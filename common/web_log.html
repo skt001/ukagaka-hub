@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ログ</title>
+  <link rel="stylesheet" href="/_ui.css">
+  <script src="/_log.js" defer></script>
+</head>
+<body>
+  <header><h1>ログ</h1><p><a href="/">← 画面に戻る</a></p></header>
+  <main>
+    <section>
+      <div class="log-controls">
+        <label>ログ
+          <select id="log-file">
+            <option value="server">server（受信）</option>
+            <option value="client">client（送信）</option>
+            <option value="system">system（内部）</option>
+          </select>
+        </label>
+        <label>レベル
+          <select id="log-level">
+            <option value="">すべて</option>
+            <option value="info">info 以上</option>
+            <option value="warn">warn 以上</option>
+            <option value="error">error のみ</option>
+          </select>
+        </label>
+        <label>末尾の行数<input id="log-tail" type="number" min="1" value="200"></label>
+        <button id="log-fetch">取得</button>
+      </div>
+      <p id="log-url"></p>
+      <div id="log-lines" aria-live="polite"></div>
+    </section>
+  </main>
+</body>
+</html>

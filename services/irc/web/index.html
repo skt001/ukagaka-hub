@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IRC API</title>
+  <link rel="stylesheet" href="/_ui.css">
+  <script src="/_ui.js" defer></script>
+</head>
+<body data-service="irc">
+  <header><h1>IRC</h1><p>APIリファレンスとファイル操作</p></header>
+  <main>
+    <section>
+      <h2>平文を発言する</h2>
+      <p><code>api/text.txt</code> に平文を書きます。行ごとに起動時に最初に指定したチャンネルへ送ります。空行は無視し、各行は既定で2秒間隔で <code>api/command.txt</code> に追加します。実際の送信間隔は保証されません。</p>
+      <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
+      <button id="plain-send">平文ファイルを作成・上書き</button><pre id="plain-result" aria-live="polite"></pre>
+      <p>処理中に上書きすると内容が失われたり重複したりする場合があります。前のファイルが消えるまで次を書かないでください。</p>
+    </section>
+    <section>
+      <h2>IRCコマンドを送る</h2>
+      <p><code>POST /v1/command</code> — 接続中のIRCサーバーへ1行送信します。プレフィックスと改行は使えません。発言も送信できます。</p>
+      <pre>curl -H 'Content-Type: application/json' -d '{"line":"PRIVMSG #channel :hello"}' http://127.0.0.1:8091/v1/command</pre>
+      <label>IRCコマンド<input id="send-value" placeholder="PRIVMSG #channel :hello"></label>
+      <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
+      <p>成功は送信を意味し、サーバーによる受理を保証しません。切断中は失敗し、再送しません。</p>
+    </section>
+    <section id="files"></section>
+    <section><h2>状態</h2><p><a href="/health"><code>GET /health</code></a> — 担当の稼働状態。IRC接続状態は保証しません。</p></section>
+  </main>
+</body>
+</html>

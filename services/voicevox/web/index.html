@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VOICEVOX API</title>
+  <link rel="stylesheet" href="/_ui.css">
+  <script src="/_ui.js" defer></script>
+</head>
+<body data-service="voicevox">
+  <header><h1>VOICEVOX</h1><p>APIリファレンスとファイル操作</p></header>
+  <main>
+    <section>
+      <h2>平文を読み上げる</h2>
+      <p><code>api/text.txt</code> に平文を書き、話者0で受付します。</p>
+      <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
+      <button id="plain-send">平文ファイルを作成・上書き</button><pre id="plain-result" aria-live="polite"></pre>
+      <p>処理中の上書きは避け、前のファイルが消えるまで次を書かないでください。</p>
+    </section>
+    <section>
+      <h2>テキストを読み上げる</h2>
+      <p><code>POST /v1/send</code> または <code>api/send.txt</code> にJSONを追記します。202は受付を示し、合成・再生を保証しません。</p>
+      <pre>{"text":"こんにちは","scope":0}</pre>
+      <label>テキスト<textarea id="send-value" rows="3">こんにちは</textarea></label>
+      <label>話者<select id="voice-scope"><option value="0">0（メイン）</option><option value="1">1（サブ）</option></select></label>
+      <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
+    </section>
+    <section id="files"></section>
+    <section><h2>状態</h2><p><a href="/health"><code>GET /health</code></a> — 音声ワーカーの状態。</p></section>
+  </main>
+</body>
+</html>

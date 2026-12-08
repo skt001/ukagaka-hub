@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Independent IRC connection and local inside-the-bot client endpoint."""
+
+import argparse
+import asyncio
+import json
+import logging
+import math
+import os
+import secrets
+import ssl
+import string
+import threading
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from common.instance import service_instance
+from common.web_api import add_log_argument, configure_server, enqueue, load_config, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
+
+LOG = logging.getLogger("irc.system")
+CLIENT = logging.getLogger("irc.client")
+SERVER = logging.getLogger("irc.server")
+LINE_LIMIT = 512
+
+
+def parse_line(line):
+    rest = line
+    if rest.startswith("@"):
+        _, separator, rest = rest.partition(" ")
+        if not separator:
+            raise ValueError("IRC tags without command")
+    prefix = ""
+    if rest.startswith(":"):
+        prefix, separator, rest = rest[1:].partition(" ")
+        if not separator:
+            raise ValueError("IRC prefix without command")
+    head, separator, trailing = rest.partition(" :")
+    parts = head.split()
+    if not parts:
+        raise ValueError("IRC command missing")
+    return prefix, parts[0].upper(), parts[1:] + ([trailing] if separator else [])
+
+
+def irc_fold(value):
+    return value.lower().translate(str.maketrans("[]\\^", "{}|~"))
+
+
+def post_event(url, event, timeout):
+    data = json.dumps(event, ensure_ascii=False).encode("utf-8")
+    request = Request(url.rstrip("/") + "/v1/events/irc", data=data,
+                      headers={"Content-Type": "application/json"})
+    with peer("HUB", urlsplit(url).netloc, "no response or request failed"):
+        with urlopen(request, timeout=timeout) as response:
+            response.read(65536)
+
+
+def process_text(server, file, stop):
+    if not server.bot.args.channel:
+        raise ValueError("no IRC channel configured")
+    channel = server.bot.args.channel[0]
+    first = True
+    for raw in file:
+        line = raw.rstrip("\n")
+        if not line.strip():
+            continue
+        command = f"PRIVMSG {channel} :{line}"
+        if any(c in command for c in "\r\n\x00") or len((command + "\r\n").encode("utf-8")) > LINE_LIMIT:
+            raise ValueError("IRC message contains a delimiter or exceeds 512 bytes")
+        if not first and stop.wait(server.bot.args.interval):
+            return False
+        enqueue(server, "command.txt", {"line": command})
+        first = False
+    if first:
+        raise ValueError("text.txt must contain a non-empty line")
+    return True
+
+
+def process_queued_command(server, body):
+    if not isinstance(body, dict) or set(body) != {"line"} or not isinstance(body["line"], str):
+        raise ValueError("expected an object containing only line")
+    future = asyncio.run_coroutine_threadsafe(server.bot.send_command(body["line"]), server.loop)
+    try:
+        future.result(timeout=10)
+    except FutureTimeoutError as error:
+        future.cancel()
+        raise RuntimeError("IRC command timed out; delivery unknown") from error
+
+
+class Handler(WebFiles, BaseHTTPRequestHandler):
+    server_version = "UkagakaIRC/1"
+    service = "irc"
+
+    def reply(self, status, body):
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_data(status, data, "application/json; charset=utf-8")
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"service": "irc", "status": "running"})
+        else:
+            self.get_web_or_file()
+
+    def do_POST(self):
+        if self.path.startswith("/files/"):
+            self.write_file("append")
+            return
+        if self.path != "/v1/command":
+            self.reply(404, {"error": "not found"})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 65536:
+                raise ValueError("invalid Content-Length")
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict) or set(body) != {"line"} or not isinstance(body["line"], str):
+                raise ValueError("expected an object containing only line")
+            future = asyncio.run_coroutine_threadsafe(
+                self.server.bot.send_command(body["line"]), self.server.loop
+            )
+            future.result(timeout=10)
+        except (ValueError, UnicodeError) as error:
+            self.reply(400, {"error": str(error)})
+            return
+        except FutureTimeoutError:
+            future.cancel()
+            self.reply(502, {"error": "IRC command timed out", "delivery": "unknown"})
+            return
+        except OSError as error:
+            report(LOG, error, "IRC command failed")
+            self.reply(502, {"error": str(error)})
+            return
+        self.reply(200, {"status": "sent"})
+
+    def do_PUT(self):
+        self.write_file("replace")
+
+    def do_DELETE(self):
+        self.write_file("delete")
+
+
+class IRC:
+    def __init__(self, args):
+        self.args = args
+        self.nick = args.nick
+        self.upstream = None
+        self.registered = False
+        self.write_lock = asyncio.Lock()
+        self.clients = set()
+        self.joined = {}
+        self.topics = {}
+        self.members = {}
+        self.names_in_progress = {}
+        self.events = asyncio.Queue(maxsize=256)
+
+    async def send_upstream(self, line):
+        if "\r" in line or "\n" in line or "\x00" in line:
+            raise ValueError("IRC line contains a delimiter")
+        data = (line + "\r\n").encode("utf-8")
+        if len(data) > LINE_LIMIT:
+            raise ValueError("IRC line exceeds 512 bytes")
+        async with self.write_lock:
+            if self.upstream is None or self.upstream.is_closing():
+                raise ConnectionError("IRC is not connected")
+            self.upstream.write(data)
+            await self.upstream.drain()
+
+    async def send_command(self, line, exclude=None):
+        prefix, command, params = parse_line(line)
+        if prefix:
+            raise ValueError("client prefixes are not allowed")
+        if not self.registered:
+            raise ConnectionError("IRC is not connected")
+        await self.send_upstream(line)
+        if command == "PRIVMSG" and len(params) >= 2:
+            await self.broadcast(
+                f":{self.nick}!{self.args.username}@hub PRIVMSG {params[0]} :{params[1]}",
+                exclude=exclude,
+            )
+            if not params[1].startswith("\x01"):
+                target = params[0]
+                self.enqueue_event(
+                    self.nick, target, params[1],
+                    not target.startswith(("#", "&", "+", "!")), own=True,
+                )
+
+    async def broadcast(self, line, exclude=None):
+        for writer in tuple(self.clients):
+            if writer is exclude:
+                continue
+            try:
+                if writer.transport.get_write_buffer_size() > 65536:
+                    SERVER.warning("IRC client is too slow; disconnecting")
+                    self.clients.discard(writer)
+                    writer.close()
+                    continue
+                writer.write((line + "\r\n").encode("utf-8"))
+            except (OSError, RuntimeError) as error:
+                SERVER.warning("IRC client write failed: %s", error)
+                self.clients.discard(writer)
+                writer.close()
+
+    def enqueue_event(self, nickname, target, text, private, own=False):
+        if not self.args.use_hub or not text.strip():
+            return
+        try:
+            self.events.put_nowait({
+                "nickname": nickname, "target": target,
+                "text": text, "private": private, "own": own,
+            })
+        except asyncio.QueueFull:
+            LOG.error("HUB event queue full; dropping IRC message")
+
+    async def event_sender(self):
+        while True:
+            event = await self.events.get()
+            try:
+                await asyncio.to_thread(post_event, self.args.hub_url, event,
+                                        self.args.hub_timeout)
+            except PeerError as error:
+                report(LOG, error, "Message not retried")
+            finally:
+                self.events.task_done()
+
+    def update_state(self, prefix, command, params):
+        speaker = prefix.split("!", 1)[0]
+        if command == "001" and params:
+            self.nick = params[0]
+            self.registered = True
+        elif command == "JOIN" and params:
+            channel = params[0]
+            key = irc_fold(channel)
+            if irc_fold(speaker) == irc_fold(self.nick):
+                self.joined[key] = channel
+            self.members.setdefault(key, {})[irc_fold(speaker)] = speaker
+        elif command == "PART" and params:
+            key = irc_fold(params[0])
+            self.members.get(key, {}).pop(irc_fold(speaker), None)
+            if irc_fold(speaker) == irc_fold(self.nick):
+                self.joined.pop(key, None)
+                self.members.pop(key, None)
+                self.topics.pop(key, None)
+        elif command == "KICK" and len(params) >= 2:
+            key = irc_fold(params[0])
+            self.members.get(key, {}).pop(irc_fold(params[1]), None)
+            if irc_fold(params[1]) == irc_fold(self.nick):
+                self.joined.pop(key, None)
+                self.members.pop(key, None)
+                self.topics.pop(key, None)
+        elif command in ("QUIT", "NICK"):
+            for members in self.members.values():
+                old = members.pop(irc_fold(speaker), None)
+                if old and command == "NICK" and params:
+                    members[irc_fold(params[0])] = params[0]
+            if command == "NICK" and params and irc_fold(speaker) == irc_fold(self.nick):
+                self.nick = params[0]
+        elif command == "353" and len(params) >= 4:
+            key = irc_fold(params[2])
+            names = self.names_in_progress.setdefault(key, {})
+            for name in params[3].split():
+                names[irc_fold(name.lstrip("~&@%+"))] = name
+        elif command == "366" and len(params) >= 2:
+            key = irc_fold(params[1])
+            if key in self.names_in_progress:
+                self.members[key] = self.names_in_progress.pop(key)
+        elif command == "332" and len(params) >= 3:
+            self.topics[irc_fold(params[1])] = params[2]
+        elif command == "TOPIC" and len(params) >= 2:
+            self.topics[irc_fold(params[0])] = params[1]
+
+    async def handle_upstream(self, line):
+        prefix, command, params = parse_line(line)
+        self.update_state(prefix, command, params)
+        if command == "PING":
+            await self.send_upstream(f"PONG :{params[-1] if params else ''}")
+            return
+        if command == "001":
+            LOG.info("IRC registered as %s", self.nick)
+            for channel in self.args.channel:
+                await self.send_upstream(f"JOIN {channel}")
+            return
+        if command == "433" and not self.registered:
+            self.nick += "_"
+            CLIENT.warning("IRC nickname in use; trying %s", self.nick)
+            await self.send_upstream(f"NICK {self.nick}")
+            return
+        if command.isdigit() and command.startswith(("4", "5")):
+            CLIENT.warning("IRC server reported error %s", command)
+        await self.broadcast(line)
+        if command == "PRIVMSG" and len(params) >= 2:
+            nick = prefix.split("!", 1)[0]
+            target, text = params[0], params[1]
+            if nick and not text.startswith("\x01") and irc_fold(nick) != irc_fold(self.nick):
+                self.enqueue_event(nick, target, text, not target.startswith(("#", "&", "+", "!")))
+
+    async def quit_upstream(self, reader):
+        try:
+            await asyncio.wait_for(self.send_upstream("QUIT :Shutting down"), 2)
+            # Keep reading so the server's reply and TLS close_notify are consumed.
+            async with asyncio.timeout(3):
+                while await reader.readline():
+                    pass
+        except (OSError, ValueError, TimeoutError, asyncio.LimitOverrunError) as error:
+            LOG.info("IRC QUIT did not complete cleanly: %s", error)
+
+    async def run_upstream(self):
+        delay = 1
+        while True:
+            reader = None
+            try:
+                context = ssl.create_default_context() if self.args.tls else None
+                async with asyncio.timeout(getattr(self.args, "connect_timeout", 15)):
+                    with peer("IRC", f"{self.args.server}:{self.args.port}", "connect failed"):
+                        reader, writer = await asyncio.open_connection(
+                            self.args.server, self.args.port, ssl=context,
+                            server_hostname=self.args.server if context else None, limit=4096,
+                        )
+                self.upstream = writer
+                self.nick = self.args.nick
+                if self.args.password_env:
+                    password = os.environ.get(self.args.password_env)
+                    if not password or any(c in password for c in "\r\n\x00"):
+                        raise ValueError("IRC password environment variable missing or invalid")
+                    await self.send_upstream("PASS :" + password)
+                await self.send_upstream("NICK " + self.nick)
+                await self.send_upstream(f"USER {self.args.username} 0 * :{self.args.realname}")
+                LOG.info("Connected to IRC %s:%d", self.args.server, self.args.port)
+                delay = 1
+                while True:
+                    raw = await reader.readline()
+                    if not raw:
+                        raise ConnectionError("IRC connection closed")
+                    if not raw.endswith(b"\n") or len(raw) > LINE_LIMIT:
+                        raise ValueError("invalid or oversized IRC line")
+                    await self.handle_upstream(raw.rstrip(b"\r\n").decode("utf-8", "replace"))
+            except (PeerError, OSError, ValueError) as error:
+                CLIENT.warning("IRC connection ended: %s; retrying in %ds", error, delay)
+            finally:
+                self.registered = False
+                self.joined.clear()
+                self.members.clear()
+                self.topics.clear()
+                self.names_in_progress.clear()
+                if self.upstream:
+                    if reader is not None and not self.upstream.is_closing():
+                        await self.quit_upstream(reader)
+                    self.upstream.close()
+                    try:
+                        await self.upstream.wait_closed()
+                    except OSError as error:
+                        CLIENT.warning("IRC connection close failed: %s", error)
+                    self.upstream = None
+                await self.broadcast(f":hub NOTICE {self.nick} :IRC disconnected; reconnecting")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+
+    async def show_channel(self, writer, channel):
+        key = irc_fold(channel)
+        writer.write(f":{self.nick}!{self.args.username}@hub JOIN :{channel}\r\n".encode())
+        if key in self.topics:
+            writer.write(f":hub 332 {self.nick} {channel} :{self.topics[key]}\r\n".encode())
+        names = " ".join(self.members.get(key, {}).values()) or self.nick
+        writer.write(f":hub 353 {self.nick} = {channel} :{names}\r\n".encode())
+        writer.write(f":hub 366 {self.nick} {channel} :End of /NAMES list.\r\n".encode())
+        await writer.drain()
+
+    async def client_session(self, reader, writer):
+        requested_nick = ""
+        user_seen = False
+        registered = False
+        cap_wait = False
+
+        async def send(line):
+            writer.write((line + "\r\n").encode("utf-8"))
+            await writer.drain()
+
+        try:
+            while True:
+                raw = await reader.readline()
+                if not raw:
+                    break
+                if not raw.endswith(b"\n") or len(raw) > LINE_LIMIT:
+                    await send("ERROR :Invalid or oversized IRC line")
+                    break
+                line = raw.rstrip(b"\r\n").decode("utf-8", "replace")
+                if not line:
+                    continue
+                prefix, command, params = parse_line(line)
+                if prefix:
+                    await send("ERROR :Client prefixes are not allowed")
+                    break
+                if command == "CAP":
+                    sub = params[0].upper() if params else ""
+                    if sub == "LS":
+                        cap_wait = not registered
+                        await send(":hub CAP * LS :")
+                    elif sub == "REQ":
+                        await send(f":hub CAP * NAK :{params[-1] if len(params) > 1 else ''}")
+                    elif sub == "END":
+                        cap_wait = False
+                elif command == "NICK" and not registered:
+                    requested_nick = params[0] if params else ""
+                elif command == "USER":
+                    user_seen = True
+                elif command == "PING":
+                    await send(f":hub PONG hub :{params[-1] if params else ''}")
+                elif command == "PONG":
+                    pass
+                elif command == "QUIT":
+                    break
+                elif registered and command == "JOIN" and params and irc_fold(params[0]) in self.joined:
+                    await self.show_channel(writer, self.joined[irc_fold(params[0])])
+                elif registered:
+                    if not self.registered:
+                        await send(f":hub NOTICE {self.nick} :Not connected to IRC")
+                        continue
+                    try:
+                        await self.send_command(line, exclude=writer)
+                    except (OSError, ValueError) as error:
+                        SERVER.warning("IRC client command failed: %s", error)
+                        await send(f":hub NOTICE {self.nick} :IRC command failed")
+                        continue
+                if not registered and requested_nick and user_seen and not cap_wait:
+                    await send(f":hub 001 {requested_nick} :Connected to IRC bot")
+                    await send(f":hub 422 {requested_nick} :MOTD unavailable")
+                    if requested_nick != self.nick:
+                        await send(f":{requested_nick}!{self.args.username}@hub NICK :{self.nick}")
+                    registered = True
+                    for channel in tuple(self.joined.values()):
+                        await self.show_channel(writer, channel)
+                    self.clients.add(writer)
+                    if not self.registered:
+                        await send(f":hub NOTICE {self.nick} :Not connected to IRC")
+        except (OSError, ValueError) as error:
+            SERVER.warning("IRC client disconnected: %s", error)
+        finally:
+            self.clients.discard(writer)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError as error:
+                SERVER.warning("IRC client close failed: %s", error)
+
+    async def run(self):
+        server = await asyncio.start_server(self.client_session, "127.0.0.1",
+                                            self.args.client_port, limit=4096)
+        try:
+            http = ThreadingHTTPServer((self.args.listen_host, self.args.listen_port), Handler)
+            configure_server(http, "irc")
+        except (OSError, ValueError):
+            server.close()
+            await server.wait_closed()
+            raise
+        http.bot = self
+        http.loop = asyncio.get_running_loop()
+        queue_stop, queue_thread = start_worker(
+            http, {"command.txt": lambda body: process_queued_command(http, body)}, LOG
+        )
+        text_stop, text_thread = start_text_worker(
+            http, lambda file, stop: process_text(http, file, stop), LOG
+        )
+        http_thread = threading.Thread(target=http.serve_forever)
+        http_thread.start()
+        LOG.info("IRC API listening on %s:%d", *http.server_address)
+        log_web_ui(LOG, http)
+        LOG.info("IRC client endpoint listening on %s", server.sockets[0].getsockname())
+        sender = asyncio.create_task(self.event_sender()) if self.args.use_hub else None
+        try:
+            async with server:
+                await self.run_upstream()
+        finally:
+            text_stop.set()
+            queue_stop.set()
+            await asyncio.to_thread(text_thread.join)
+            await asyncio.to_thread(queue_thread.join)
+            if sender is not None:
+                sender.cancel()
+                try:
+                    await sender
+                except asyncio.CancelledError:
+                    pass
+            await asyncio.to_thread(http.shutdown)
+            http.server_close()
+            http_thread.join()
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replace", action="store_true", help="stop the existing instance from this repository")
+    parser.add_argument("--config", help="TOML configuration file (default: .ukagaka in current directory)")
+    parser.add_argument("--server")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--tls", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--nick")
+    parser.add_argument("--username")
+    parser.add_argument("--realname")
+    parser.add_argument("--channel", action="append")
+    parser.add_argument("--password-env")
+    parser.add_argument("--client-port", type=int)
+    parser.add_argument("--use-hub", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--hub-url")
+    parser.add_argument("--hub-timeout", type=float)
+    parser.add_argument("--connect-timeout", type=float, help="IRC connection timeout in seconds")
+    parser.add_argument("--interval", type=float, help="seconds between text file IRC messages (default: 2)")
+    parser.add_argument("--listen-host")
+    parser.add_argument("--listen-port", type=int)
+    add_log_argument(parser)
+    args = parser.parse_args(argv)
+    defaults = {
+        "server": "dh.ircnet.ne.jp", "port": 6697, "tls": True,
+        "nick": None, "username": None, "realname": "Ukagaka HUB",
+        "channel": None, "password_env": None, "client_port": 16667,
+        "use_hub": True, "hub_url": "http://127.0.0.1:8090", "hub_timeout": 15,
+        "connect_timeout": 15,
+        "interval": 2.0,
+        "listen_host": "127.0.0.1", "listen_port": 8091,
+    }
+    path = Path(args.config if args.config is not None else ".ukagaka")
+    config = load_config(parser, path, args.config is not None)
+    section = config.get("irc", {})
+    if not isinstance(section, dict):
+        parser.error("[irc] must be a table")
+    for key, value in section.items():
+        if key not in defaults:
+            parser.error(f"unknown [irc] setting: {key}")
+        expected = {
+            "nick": str, "username": str, "channel": list, "password_env": str,
+        }.get(key, type(defaults[key]))
+        if not (type(value) is expected or key in ("hub_timeout", "connect_timeout", "interval") and type(value) in (int, float)):
+            parser.error(f"invalid type for [irc].{key}")
+        if key == "channel" and not all(isinstance(item, str) for item in value):
+            parser.error("[irc].channel must contain only strings")
+    for key, default in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, section.get(key, default))
+    if args.nick is None or args.username is None or args.channel is None:
+        identity = "".join(secrets.choice(string.ascii_lowercase) for _ in range(6))
+        if args.nick is None:
+            args.nick = identity
+        if args.username is None:
+            args.username = identity
+        if args.channel is None:
+            args.channel = ["#" + identity]
+    if not all(1 <= port <= 65535 for port in (args.port, args.client_port, args.listen_port)):
+        parser.error("port must be between 1 and 65535")
+    if not math.isfinite(args.hub_timeout) or args.hub_timeout <= 0:
+        parser.error("hub-timeout must be positive and finite")
+    if not math.isfinite(args.connect_timeout) or args.connect_timeout <= 0:
+        parser.error("connect-timeout must be positive and finite")
+    try:
+        validate_http_url(args.hub_url)
+    except ValueError as error:
+        parser.error(f"hub-url {error}")
+    if not math.isfinite(args.interval) or args.interval < 0:
+        parser.error("interval must be a non-negative finite number")
+    for name in ("server", "nick", "username", "realname", "listen_host"):
+        value = getattr(args, name)
+        if not value or any(c in value for c in "\r\n\x00"):
+            parser.error(f"{name} must not be empty or contain control delimiters")
+    for name in ("server", "nick", "username"):
+        if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in getattr(args, name)):
+            parser.error(f"{name} must be a single token")
+    if args.password_env is not None and not args.password_env.strip():
+        parser.error("password-env must be a non-empty environment variable name")
+    for channel in args.channel:
+        if not channel.startswith(("#", "&", "+", "!")) or any(
+            c.isspace() or ord(c) < 32 or ord(c) == 127 for c in channel
+        ):
+            parser.error("channel must be a single IRC channel name")
+    args.log_levels = resolve_log(parser, args, config)
+    return args
+
+
+def main():
+    args = parse_args()
+    with service_instance("irc", args.replace) as instance:
+        run(args, instance)
+
+
+def run(args, instance):
+    setup_logging("irc", args.log_levels)
+    LOG.info(
+        "IRC settings: server=%s port=%d TLS=%s nick=%s username=%s channels=%s",
+        args.server, args.port, args.tls, args.nick, args.username,
+        ", ".join(args.channel) if args.channel else "(none)",
+    )
+    LOG.info("HUB forwarding %s", "enabled" if args.use_hub else "disabled")
+    async def run_irc():
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        instance.on_replace(lambda: loop.call_soon_threadsafe(task.cancel))
+        try:
+            await IRC(args).run()
+        except asyncio.CancelledError:
+            LOG.info("Stopping IRC")
+
+    try:
+        asyncio.run(run_irc())
+    except KeyboardInterrupt:
+        LOG.info("Stopping IRC")
+
+
+if __name__ == "__main__":
+    main()

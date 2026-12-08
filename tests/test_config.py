@@ -1,0 +1,203 @@
+import contextlib
+import importlib.util
+import io
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hub = load("hub")
+irc = load("irc")
+sstp = load("sstp")
+voicevox = load("voicevox")
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        previous = os.getcwd()
+        os.chdir(self.directory.name)
+        self.addCleanup(os.chdir, previous)
+        self.path = Path(".ukagaka")
+
+    def test_unconfigured_irc_generates_one_identity(self):
+        args = irc.parse_args([])
+        self.assertRegex(args.nick, r"^[a-z]{6}$")
+        self.assertEqual(args.username, args.nick)
+        self.assertEqual(args.channel, ["#" + args.nick])
+        self.assertEqual(args.interval, 2)
+        self.assertEqual(args.connect_timeout, 15)
+        self.assertEqual(irc.parse_args(["--interval", "0.5"]).interval, 0.5)
+        self.assertEqual((args.server, args.port, args.tls), ("dh.ircnet.ne.jp", 6697, True))
+        self.assertEqual((args.listen_host, args.listen_port), ("127.0.0.1", 8091))
+        self.assertEqual(hub.parse_args([]).listen_port, 8090)
+        sstp_args = sstp.parse_args([])
+        self.assertEqual(
+            (sstp_args.client_host, sstp_args.client_port, sstp_args.target_port),
+            ("127.0.0.1", 9801, 9821),
+        )
+
+    def test_shared_config_and_cli_precedence(self):
+        self.path.write_text(
+            """\
+[irc]
+server = "server.example"
+port = 7777
+tls = false
+nick = "configured"
+username = "user"
+realname = "real"
+channel = ["#one", "#two"]
+password_env = "IRC_PASS"
+client_port = 16668
+listen_host = "localhost"
+listen_port = 9001
+hub_url = "http://localhost:9000"
+hub_timeout = 4.5
+connect_timeout = 3.5
+[hub]
+listen_host = "localhost"
+listen_port = 9000
+sstp_url = "http://localhost:9002"
+timeout = 4.5
+forward_private = false
+[sstp]
+listen_host = "localhost"
+listen_port = 9002
+target_host = "ghost"
+target_port = 9802
+client_host = "localhost"
+client_port = 9804
+client_timeout = 2.5
+sender = "sender"
+charset = "shift_jis"
+timeout = 4.5
+""", encoding="utf-8")
+        args = irc.parse_args(["--nick", "override", "--channel", "#override", "--tls"])
+        self.assertEqual(
+            (args.server, args.port, args.tls, args.nick, args.username, args.realname),
+            ("server.example", 7777, True, "override", "user", "real"),
+        )
+        self.assertEqual(args.channel, ["#override"])
+        self.assertEqual(
+            (args.password_env, args.client_port, args.hub_url, args.hub_timeout,
+             args.connect_timeout),
+            ("IRC_PASS", 16668, "http://localhost:9000", 4.5, 3.5),
+        )
+        self.assertEqual((args.listen_host, args.listen_port), ("localhost", 9001))
+        self.assertEqual(irc.parse_args(["--listen-port", "9003"]).listen_port, 9003)
+        hub_args = hub.parse_args(["--listen-port", "9001", "--forward-private"])
+        self.assertEqual(
+            (hub_args.listen_host, hub_args.listen_port, hub_args.sstp_url,
+             hub_args.timeout, hub_args.forward_private),
+            ("localhost", 9001, "http://localhost:9002", 4.5, True),
+        )
+        sstp_args = sstp.parse_args(["--target-port", "9803"])
+        self.assertEqual(
+            (sstp_args.listen_host, sstp_args.listen_port, sstp_args.target_host,
+             sstp_args.target_port, sstp_args.client_host, sstp_args.client_port,
+             sstp_args.client_timeout, sstp_args.sender, sstp_args.charset,
+             sstp_args.timeout),
+            ("localhost", 9002, "ghost", 9803, "localhost", 9804, 2.5,
+             "sender", "shift_jis", 4.5),
+        )
+
+    def test_partial_identity_uses_one_generated_value_for_missing_fields(self):
+        self.path.write_text('[irc]\nnick = "fixed"\n', encoding="utf-8")
+        args = irc.parse_args([])
+        self.assertEqual(args.nick, "fixed")
+        self.assertRegex(args.username, r"^[a-z]{6}$")
+        self.assertEqual(args.channel, ["#" + args.username])
+
+    def test_delivery_flags_use_config_and_cli_precedence(self):
+        self.path.write_text(
+            "[irc]\nuse_hub = false\n[hub]\nuse_sstp = false\n"
+            "[sstp]\nuse_target = false\nuse_voicevox = true\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(irc.parse_args([]).use_hub)
+        self.assertTrue(irc.parse_args(["--use-hub"]).use_hub)
+        self.assertFalse(hub.parse_args([]).use_sstp)
+        self.assertTrue(hub.parse_args(["--use-sstp"]).use_sstp)
+        args = sstp.parse_args(["--use-target", "--no-use-voicevox"])
+        self.assertTrue(args.use_target)
+        self.assertFalse(args.use_voicevox)
+        self.assertFalse(sstp.parse_args([]).use_target)
+        self.assertTrue(sstp.parse_args([]).use_voicevox)
+
+        self.path.write_text('[irc]\nuse_hub = "false"\n', encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            irc.parse_args([])
+        self.path.write_text('[irc]\nhub_url = ""\n', encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            irc.parse_args([])
+
+    def test_unconfigured_start_logs_generated_connection_settings(self):
+        with patch.object(sys, "argv", ["irc.py"]), \
+             patch.object(irc.IRC, "run", new=lambda self: None), \
+             patch.object(irc.asyncio, "run", side_effect=lambda coroutine: coroutine.close()), \
+             patch.object(irc, "service_instance"), \
+             patch.object(irc, "setup_logging"), \
+             self.assertLogs("irc", level="INFO") as logs:
+            irc.main()
+        self.assertRegex(
+            logs.output[0],
+            r"server=dh\.ircnet\.ne\.jp port=6697 TLS=True nick=([a-z]{6}) username=\1 channels=#\1",
+        )
+
+    def test_invalid_or_explicitly_missing_config_fails(self):
+        for module in (hub, irc, sstp, voicevox):
+            with self.subTest(module=module.__name__), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    module.parse_args(["--config", "missing.ukagaka"])
+        self.path.write_text("[hub]\nforward_private = 'false'\n", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hub.parse_args([])
+        self.path.write_text("[irc]\nchannel = [1]\n", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            irc.parse_args([])
+        self.path.write_text("[sstp\n", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            sstp.parse_args([])
+
+    def test_invalid_urls_and_unknown_sections_fail_consistently(self):
+        cases = (
+            (hub, '[hub]\nsstp_url = "http:///"\n'),
+            (irc, '[irc]\nhub_url = "https://"\n'),
+            (sstp, '[sstp]\nvoicevox_url = "voicevox.local"\n'),
+            (voicevox, '[voicevox]\nengine = "http:///"\n'),
+        )
+        for module, config in cases:
+            self.path.write_text(config, encoding="utf-8")
+            with self.subTest(module=module.__name__), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    module.parse_args([])
+        self.path.write_text("[typo]\nlisten_port = 9999\n", encoding="utf-8")
+        for module in (hub, irc, sstp, voicevox):
+            with self.subTest(module=module.__name__, section="typo"), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    module.parse_args([])
+
+    def test_explicit_config_does_not_merge_default_file(self):
+        self.path.write_text('[hub]\nlisten_port = 1234\n', encoding="utf-8")
+        Path("other.ukagaka").write_text("[hub]\n", encoding="utf-8")
+        self.assertEqual(hub.parse_args(["--config", "other.ukagaka"]).listen_port, 8090)
+
+
+if __name__ == "__main__":
+    unittest.main()

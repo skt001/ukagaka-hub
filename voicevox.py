@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Independent VOICEVOX speech service."""
+
+import argparse
+import http.client
+import json
+import logging
+import math
+import os
+import platform
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+from common.instance import service_instance
+from common.web_api import WebFiles, add_log_argument, configure_server, enqueue, load_config, log_web_ui, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url
+
+LOG = logging.getLogger("voicevox.system")
+SERVER = logging.getLogger("voicevox.server")
+CLIENT = logging.getLogger("voicevox.client")
+MAX_BODY = 65536
+ENGINE_TIMEOUT = 120
+
+
+class Uuid7:
+    def __init__(self):
+        self.last_ms = 0
+        self.seq = 0
+
+    def next(self):
+        ms = time.time_ns() // 1_000_000
+        if ms == self.last_ms:
+            self.seq += 1
+        else:
+            self.last_ms = ms
+            self.seq = 0
+        value = ((ms & 0xFFFFFFFFFFFF) << 80
+                 | 0x7 << 76
+                 | (self.seq & 0xFFF) << 64
+                 | 0x2 << 62
+                 | secrets.randbits(62))
+        h = f"{value:032x}"
+        return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+def split_sentences(text):
+    parts = []
+    remaining = text.strip()
+    while remaining:
+        if len(remaining) <= 60:
+            parts.append(remaining)
+            break
+        limit = min(len(remaining), 100)
+        urls = [(match.start(), match.end())
+                for match in re.finditer(r"https?://\S+", remaining)]
+        sentences, pauses = [], []
+        for index, character in enumerate(remaining[:limit], 1):
+            if any(start < index < end for start, end in urls):
+                continue
+            if character in "。！？!?\n" or (
+                character == "." and (index == len(remaining) or remaining[index].isspace())
+            ):
+                sentences.append(index)
+            elif character in "、，, \t":
+                pauses.append(index)
+        candidates = [position for position in sentences if position >= 30]
+        if not candidates:
+            candidates = [position for position in pauses if position >= 30]
+        if candidates:
+            end = min(candidates, key=lambda position: (abs(position - 60), -position))
+        elif len(remaining) <= 100:
+            end = len(remaining)
+        else:
+            end = limit
+            for start, stop in urls:
+                if start < end < stop and start:
+                    end = start
+                    break
+        part = remaining[:end].strip()
+        if part:
+            parts.append(part)
+        remaining = remaining[end:].strip()
+    return parts
+
+
+def selected_player(player):
+    if player == "auto":
+        return "winsound" if platform.system() == "Windows" else "aplay"
+    return player
+
+
+def play_one(player, path):
+    resolved = selected_player(player)
+    if player == "auto" and resolved == "winsound":
+        import winsound
+        winsound.PlaySound(str(path), winsound.SND_FILENAME)
+        return 0
+    return subprocess.run([resolved, str(path)]).returncode
+
+
+def free_dest(out_dir, name):
+    dest = out_dir / name
+    while dest.exists():
+        name = "_" + name
+        dest = out_dir / name
+    return dest
+
+
+def parse_text_name(name):
+    if name.startswith(".") or not name.endswith(".txt"):
+        return None
+    uuid, sep, model = name[:-4].rpartition("_")
+    if not sep or not uuid or not model.isdigit():
+        return None
+    return uuid, int(model)
+
+
+def synthesize(engine, style_id, text):
+    query = urlencode({"text": text, "speaker": style_id})
+    request = Request(f"{engine}/audio_query?{query}", method="POST")
+    with urlopen(request, timeout=ENGINE_TIMEOUT) as response:
+        body = response.read()
+    request = Request(f"{engine}/synthesis?speaker={style_id}", data=body,
+                      headers={"Content-Type": "application/json"}, method="POST")
+    with urlopen(request, timeout=ENGINE_TIMEOUT) as response:
+        return response.read()
+
+
+def segment_name(name):
+    match = re.fullmatch(r"(.+_\d+)_([0-9]{6})\.wav", name)
+    if not match or int(match.group(2)) == 0:
+        return None
+    return match.group(1), int(match.group(2))
+
+
+def manifest_path(directory, stem):
+    return directory / f".{stem}.segments.json"
+
+
+def segment_paths(directory, stem, count):
+    return [directory / f"{stem}_{index:06d}.wav" for index in range(1, count + 1)]
+
+
+def read_segment_count(path):
+    count = json.loads(path.read_text(encoding="utf-8"))["segments"]
+    if type(count) is not int or not 1 <= count <= 999999:
+        raise ValueError(f"invalid segment count in {path}")
+    return count
+
+
+def link_once(source, destination):
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        if not os.path.samefile(source, destination):
+            raise FileExistsError(f"destination already exists: {destination}")
+
+
+def remove_work(directory, allowed):
+    entries = list(directory.iterdir())
+    if any(entry.name not in allowed or entry.is_symlink() or not entry.is_file()
+           for entry in entries):
+        raise OSError(f"unexpected file in work directory: {directory}")
+    for entry in sorted(entries, key=lambda path: path.name in ("published", "commit.json")):
+        entry.unlink()
+    directory.rmdir()
+
+
+def write_work_json(directory, name, data):
+    temporary = directory / f"{name[:-5]}.tmp"
+    temporary.write_text(json.dumps(data), encoding="utf-8")
+    temporary.replace(directory / name)
+
+
+def publish_job(stage, txt, wav, mp3, done):
+    job = json.loads((stage / "job.json").read_text(encoding="utf-8"))
+    name = job["text"]
+    if not isinstance(name, str) or Path(name).name != name or not parse_text_name(name):
+        raise ValueError(f"invalid text name in {stage}")
+    if job["destination"] not in ("mp3", "done"):
+        raise ValueError(f"invalid destination in {stage}")
+    target = mp3 if job["destination"] == "mp3" else done
+    stem = Path(name).stem
+    ready = stage / "ready.json"
+    count = read_segment_count(ready)
+    staged = segment_paths(stage, stem, count)
+    if not all(path.is_file() and not path.is_symlink() for path in staged):
+        raise ValueError(f"incomplete staged audio: {stage}")
+    link_once(ready, manifest_path(target, stem))
+    source, destination = txt / name, target / name
+    if source.exists():
+        link_once(source, destination)
+        source.unlink()
+    elif not destination.is_file():
+        raise FileNotFoundError(f"text missing for staged job: {name}")
+    for path in staged:
+        link_once(path, wav / path.name)
+    (stage / "published").touch()
+    remove_work(stage, {"job.json", "ready.json", "published", *(path.name for path in staged)})
+    LOG.info("Queued %d speech segments for %s", count, name)
+
+
+def recover_jobs(txt, wav, mp3, done):
+    for stage in sorted(wav.glob(".job-*")):
+        if not stage.is_dir() or stage.is_symlink():
+            raise OSError(f"invalid speech work directory: {stage}")
+        if (stage / "published").is_file():
+            allowed = {"job.json", "ready.json", "published"}
+            allowed.update(path.name for path in stage.iterdir() if segment_name(path.name))
+            remove_work(stage, allowed)
+            continue
+        job_file = stage / "job.json"
+        if not job_file.exists() and all(path.name == "job.tmp" for path in stage.iterdir()):
+            remove_work(stage, {"job.tmp"})
+            continue
+        job = json.loads(job_file.read_text(encoding="utf-8"))
+        name = job["text"]
+        if not isinstance(name, str) or Path(name).name != name or not parse_text_name(name):
+            raise ValueError(f"invalid text name in {stage}")
+        if (stage / "ready.json").is_file():
+            publish_job(stage, txt, wav, mp3, done)
+        else:
+            if not (txt / name).is_file():
+                raise OSError(f"text missing for incomplete staged job: {name}")
+            stem = Path(name).stem
+            allowed = {"job.json", "ready.tmp"}
+            allowed.update(path.name for path in stage.iterdir()
+                           if (segment := segment_name(path.name)) and segment[0] == stem)
+            remove_work(stage, allowed)
+            LOG.warning("Discarded incomplete synthesis work for %s; text will be retried", name)
+
+
+def convert(engine, txt, wav, mp3, done, ffmpeg):
+    texts = sorted(path for path in txt.iterdir()
+                   if path.is_file() and parse_text_name(path.name))
+    for path in texts:
+        _, model_id = parse_text_name(path.name)
+        SERVER.info("Reading text queue file %s", path.name)
+        if any((directory / path.name).exists() or manifest_path(directory, path.stem).exists()
+               for directory in (mp3, done)) or (mp3 / f"{path.stem}.mp3").exists():
+            CLIENT.error("Text queue destination already exists for %s; left in %s", path.name, txt)
+            return False
+        sentences = split_sentences(path.read_text(encoding="utf-8"))
+        if not sentences or len(sentences) > 999999:
+            CLIENT.error("Invalid number of speech segments for %s; left in %s", path.name, txt)
+            return False
+        staged_names = [f"{path.stem}_{index:06d}.wav" for index in range(1, len(sentences) + 1)]
+        if any((directory / name).exists() for name in staged_names for directory in (wav, mp3, done)):
+            CLIENT.error("Voice queue destination already exists for %s; left in %s", path.name, txt)
+            return False
+        stage = Path(tempfile.mkdtemp(prefix=".job-", dir=wav))
+        write_work_json(stage, "job.json",
+                        {"text": path.name, "destination": "mp3" if ffmpeg else "done"})
+        for name, sentence in zip(staged_names, sentences):
+            try:
+                audio = synthesize(engine, model_id, sentence)
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+                target = urlsplit(engine).netloc.rsplit("@", 1)[-1]
+                CLIENT.warning("VOICEVOX %s synthesis failed for %s (style %s): %s; left in %s",
+                               target, path.name, model_id, error, txt)
+                remove_work(stage, {"job.json", *staged_names})
+                return False
+            (stage / name).write_bytes(audio)
+        write_work_json(stage, "ready.json", {"segments": len(sentences)})
+        publish_job(stage, txt, wav, mp3, done)
+    return True
+
+
+def file_identity(path):
+    metadata = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"not a regular file: {path}")
+    return [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
+
+
+def finish_archive(stage, mp3):
+    commit = json.loads((stage / "commit.json").read_text(encoding="utf-8"))
+    stem, identities = commit["stem"], commit["identities"]
+    if not isinstance(stem, str) or Path(stem).name != stem or not parse_text_name(f"{stem}.txt"):
+        raise ValueError(f"invalid archive name in {stage}")
+    if not isinstance(identities, list) or not 1 <= len(identities) <= 999999:
+        raise ValueError(f"invalid archive metadata in {stage}")
+    paths = segment_paths(mp3, stem, len(identities))
+    encoded, destination = stage / "archive.mp3", mp3 / f"{stem}.mp3"
+    if not encoded.is_file():
+        if destination.is_file() and not manifest_path(mp3, stem).exists() and not any(
+            path.exists() for path in paths
+        ):
+            remove_work(stage, {"job.json", "combined.wav", "archive.mp3", "commit.json"})
+            return
+        raise OSError(f"encoded audio missing in {stage}")
+    if not destination.exists() and not all(path.exists() for path in paths):
+        raise OSError(f"played segments missing before publishing {stem}")
+    for path, identity in zip(paths, identities):
+        if path.exists() and file_identity(path) != identity:
+            raise ValueError(f"played segment changed during encoding: {path.name}")
+    link_once(encoded, destination)
+    for path, identity in zip(paths, identities):
+        if path.exists():
+            if file_identity(path) != identity:
+                raise ValueError(f"played segment changed before deletion: {path.name}")
+            path.unlink()
+    manifest_path(mp3, stem).unlink(missing_ok=True)
+    remove_work(stage, {"job.json", "combined.wav", "archive.mp3", "commit.json"})
+    LOG.info("Archived played audio as %s", destination.name)
+
+
+def recover_archives(mp3):
+    for stage in sorted(mp3.glob(".archive-*")):
+        if not stage.is_dir() or stage.is_symlink():
+            raise OSError(f"invalid archive work directory: {stage}")
+        if (stage / "commit.json").is_file():
+            finish_archive(stage, mp3)
+        else:
+            job_file = stage / "job.json"
+            if not job_file.exists() and all(path.name == "job.tmp" for path in stage.iterdir()):
+                remove_work(stage, {"job.tmp"})
+                continue
+            job = json.loads(job_file.read_text(encoding="utf-8"))
+            stem = job["stem"]
+            if not isinstance(stem, str) or Path(stem).name != stem or not parse_text_name(f"{stem}.txt"):
+                raise ValueError(f"invalid archive name in {stage}")
+            if (mp3 / f"{stem}.mp3").exists():
+                raise OSError(f"MP3 exists for incomplete archive: {stem}")
+            remove_work(stage, {"job.json", "combined.wav", "archive.mp3", "commit.tmp"})
+            LOG.warning("Discarded incomplete MP3 encoding for %s; WAV files retained", stem)
+
+
+def archive_voice(stem, wav, mp3, ffmpeg):
+    manifest = manifest_path(mp3, stem)
+    if not manifest.is_file():
+        return
+    if not (mp3 / f"{stem}.txt").is_file():
+        CLIENT.warning("Text file missing for %s; played WAV files retained", stem)
+        return
+    try:
+        count = read_segment_count(manifest)
+        if any(path.exists() for path in segment_paths(wav, stem, count)):
+            return
+        paths = segment_paths(mp3, stem, count)
+        if not all(path.is_file() for path in paths):
+            raise ValueError("played segments are incomplete")
+        before = [file_identity(path) for path in paths]
+        if not ffmpeg:
+            CLIENT.warning("FFmpeg unavailable; played WAV files for %s retained in %s", stem, mp3)
+            return
+        if (mp3 / f"{stem}.mp3").exists():
+            raise FileExistsError(f"MP3 destination already exists for {stem}")
+        stage = Path(tempfile.mkdtemp(prefix=".archive-", dir=mp3))
+        write_work_json(stage, "job.json", {"stem": stem})
+        try:
+            combined = stage / "combined.wav"
+            with wave.open(str(combined), "wb") as output:
+                expected = None
+                for path in paths:
+                    with wave.open(str(path), "rb") as source:
+                        params = (source.getnchannels(), source.getsampwidth(),
+                                  source.getframerate(), source.getcomptype())
+                        if expected is None:
+                            expected = params
+                            output.setnchannels(params[0])
+                            output.setsampwidth(params[1])
+                            output.setframerate(params[2])
+                            output.setcomptype(params[3], source.getcompname())
+                        elif params != expected:
+                            raise ValueError("incompatible WAV formats")
+                        frames_read = 0
+                        frame_size = params[0] * params[1]
+                        while frames := source.readframes(65536):
+                            if len(frames) % frame_size:
+                                raise ValueError(f"invalid WAV frames: {path.name}")
+                            frames_read += len(frames) // frame_size
+                            output.writeframes(frames)
+                        if frames_read != source.getnframes():
+                            raise ValueError(f"truncated WAV: {path.name}")
+            encoded = stage / "archive.mp3"
+            result = subprocess.run(
+                [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
+                 "-i", str(combined), "-c:a", "libmp3lame", "-b:a", "32k", str(encoded)],
+                capture_output=True, text=True, timeout=ENGINE_TIMEOUT,
+            )
+            if result.returncode:
+                raise RuntimeError(f"FFmpeg exited {result.returncode}: {result.stderr.strip()}")
+            if any(file_identity(path) != identity for path, identity in zip(paths, before)):
+                raise ValueError("played segment changed during encoding")
+            write_work_json(stage, "commit.json", {"stem": stem, "identities": before})
+            finish_archive(stage, mp3)
+        except (OSError, ValueError, KeyError, TypeError, EOFError, wave.Error,
+                RuntimeError, subprocess.SubprocessError):
+            if stage.exists() and not (stage / "commit.json").exists():
+                remove_work(stage, {"job.json", "combined.wav", "archive.mp3", "commit.tmp"})
+            raise
+    except (OSError, ValueError, KeyError, TypeError, EOFError, wave.Error,
+            RuntimeError, subprocess.SubprocessError) as error:
+        CLIENT.warning("Could not archive %s: %s; played WAV files retained where possible", stem, error)
+
+
+def finish_done(stem, wav, done):
+    manifest = manifest_path(done, stem)
+    if not (done / f"{stem}.txt").is_file():
+        CLIENT.warning("Text file missing for %s; played WAV files retained", stem)
+        return
+    count = read_segment_count(manifest)
+    if any(path.exists() for path in segment_paths(wav, stem, count)):
+        return
+    if all(path.is_file() for path in segment_paths(done, stem, count)):
+        manifest.unlink()
+    else:
+        CLIENT.warning("Played segments are incomplete for %s", stem)
+
+
+def play(wav, mp3, done, player, ffmpeg):
+    player_name = selected_player(player)
+    wavs = sorted(path for path in wav.iterdir()
+                  if path.is_file() and not path.name.startswith(".") and path.suffix == ".wav")
+    for path in wavs:
+        segment = segment_name(path.name)
+        stem = segment[0] if segment else None
+        targets = [directory for directory in (mp3, done)
+                   if stem and manifest_path(directory, stem).is_file()]
+        if len(targets) > 1:
+            CLIENT.error("Conflicting speech manifests for %s", path.name)
+            return False
+        target = targets[0] if targets else done
+        destination = target / path.name if targets else free_dest(target, path.name)
+        if targets and destination.exists():
+            if not os.path.samefile(path, destination):
+                CLIENT.error("Played audio destination already exists: %s", destination)
+                return False
+            path.unlink()
+        else:
+            SERVER.info("Reading voice queue file %s", path.name)
+            try:
+                code = play_one(player, path)
+            except FileNotFoundError:
+                CLIENT.error("Player not found: %s", player_name)
+                return False
+            except OSError as error:
+                CLIENT.error("Cannot start player %s: %s", player_name, error)
+                return False
+            except RuntimeError as error:
+                CLIENT.error("Playback failed (%s): %s", player_name, error)
+                return False
+            if code != 0:
+                CLIENT.error("Playback failed (%s): %s; left in %s", code, path.name, wav)
+                return False
+            link_once(path, destination)
+            path.unlink()
+            LOG.info("Played %s -> %s", path.name, destination)
+        if targets and target == mp3:
+            archive_voice(stem, wav, mp3, ffmpeg)
+        elif targets:
+            finish_done(stem, wav, done)
+    return True
+
+
+class Handler(WebFiles, BaseHTTPRequestHandler):
+    server_version = "UkagakaVoicevox/1"
+    service = "voicevox"
+
+    def reply(self, status, body):
+        self.send_data(status, json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8")
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200 if self.server.speech_thread.is_alive() else 503, {
+                "service": "voicevox",
+                "status": "running" if self.server.speech_thread.is_alive() else "worker stopped",
+            })
+        else:
+            self.get_web_or_file()
+
+    def do_POST(self):
+        if self.path.startswith("/files/"):
+            self.write_file("append")
+            return
+        if self.path != "/v1/send":
+            self.reply(404, {"error": "not found"})
+            return
+        if self.path == "/v1/send" and not self.server.speech_thread.is_alive():
+            self.reply(503, {"error": "speech worker stopped"})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= MAX_BODY:
+                raise ValueError("invalid Content-Length")
+            body = json.loads(self.rfile.read(size))
+            validate_body(body)
+            enqueue(self.server, "send.txt", body)
+        except (ValueError, UnicodeError) as error:
+            self.reply(400, {"error": str(error)})
+            return
+        except OSError as error:
+            report(LOG, error, "Could not enqueue VOICEVOX request")
+            self.reply(500, {"error": "could not write queue"})
+            return
+        self.reply(202, {"status": "queued"})
+
+    def do_PUT(self):
+        self.write_file("replace")
+
+    def do_DELETE(self):
+        self.write_file("delete")
+
+
+def validate_body(body):
+    if not isinstance(body, dict) or set(body) != {"text", "scope"}:
+        raise ValueError("expected an object containing text and scope")
+    if not isinstance(body["text"], str) or not body["text"].strip():
+        raise ValueError("text must be a non-empty string")
+    if type(body["scope"]) is not int or body["scope"] not in (0, 1):
+        raise ValueError("scope must be 0 or 1")
+
+
+def process_send(server, body):
+    validate_body(body)
+    if not server.speech_thread.is_alive():
+        raise RuntimeError("speech worker stopped; text not queued")
+    style = server.main_style if body["scope"] == 0 else server.sub_style
+    name = f"{server.names.next()}_{style}.txt"
+    temporary = server.txt / f".tmp-{name}"
+    temporary.write_text(body["text"], encoding="utf-8")
+    temporary.replace(server.txt / name)
+    LOG.info("Queued text file %s", name)
+
+
+def process_text(server, file, stop):
+    body = {"text": file.read(), "scope": 0}
+    validate_body(body)
+    enqueue(server, "send.txt", body)
+    return True
+
+
+def start_queues(server):
+    return start_worker(server, {"send.txt": lambda body: process_send(server, body)}, LOG)
+
+
+def ffmpeg_encoder():
+    executable = shutil.which("ffmpeg")
+    if not executable:
+        CLIENT.warning("FFmpeg not found; played text and WAV files will be kept in done")
+        return None
+    try:
+        result = subprocess.run([executable, "-hide_banner", "-encoders"],
+                                capture_output=True, text=True, timeout=ENGINE_TIMEOUT)
+    except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+        CLIENT.warning("Cannot inspect FFmpeg encoders: %s; played files will be kept in done", error)
+        return None
+    if result.returncode:
+        CLIENT.warning("FFmpeg encoder probe failed (%s): %s; played files will be kept in done",
+                       result.returncode, result.stderr.strip())
+        return None
+    if not re.search(r"^\s*A\S{5}\s+libmp3lame(?:\s|$)", result.stdout, re.MULTILINE):
+        CLIENT.warning("FFmpeg libmp3lame encoder unavailable; played files will be kept in done")
+        return None
+    return executable
+
+
+def speech_loop(server, stop):
+    try:
+        ffmpeg = ffmpeg_encoder()
+        recover_jobs(server.txt, server.wav, server.mp3, server.done)
+        recover_archives(server.mp3)
+        for manifest in sorted(server.done.glob(".*.segments.json")):
+            finish_done(manifest.name[1:-len(".segments.json")], server.wav, server.done)
+        for manifest in sorted(server.mp3.glob(".*.segments.json")):
+            archive_voice(manifest.name[1:-len(".segments.json")], server.wav, server.mp3, ffmpeg)
+        while not stop.is_set():
+            if not convert(server.engine, server.txt, server.wav, server.mp3, server.done, ffmpeg):
+                LOG.error("Speech worker stopped after conversion failure")
+                return
+            if not play(server.wav, server.mp3, server.done, server.player, ffmpeg):
+                LOG.error("Speech worker stopped after playback failure")
+                return
+            stop.wait(server.interval)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        LOG.exception("Speech worker stopped: %s", error)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replace", action="store_true", help="stop the existing instance from this repository")
+    parser.add_argument("--config")
+    parser.add_argument("--listen-host")
+    parser.add_argument("--listen-port", type=int)
+    parser.add_argument("--engine")
+    parser.add_argument("--player")
+    parser.add_argument("--main", type=int)
+    parser.add_argument("--sub", type=int)
+    parser.add_argument("--interval", type=float)
+    add_log_argument(parser)
+    args = parser.parse_args(argv)
+    defaults = {"listen_host": "127.0.0.1", "listen_port": 8093,
+                "engine": "http://127.0.0.1:50021", "player": "auto",
+                "main": 108, "sub": 3, "interval": 1.0}
+    path = Path(args.config if args.config is not None else ".ukagaka")
+    config = load_config(parser, path, args.config is not None)
+    section = config.get("voicevox", {})
+    if not isinstance(section, dict):
+        parser.error("[voicevox] must be a table")
+    for key, value in section.items():
+        if key not in defaults:
+            parser.error(f"unknown [voicevox] setting: {key}")
+        if type(value) is not type(defaults[key]) and not (
+            key == "interval" and type(value) in (int, float)
+        ):
+            parser.error(f"invalid type for [voicevox].{key}")
+    for key, default in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, section.get(key, default))
+    try:
+        validate_http_url(args.engine)
+    except ValueError as error:
+        parser.error(f"engine {error}")
+    if not args.listen_host.strip() or not args.player.strip():
+        parser.error("listen host and player must be non-empty")
+    if not 1 <= args.listen_port <= 65535 or min(args.main, args.sub) < 0:
+        parser.error("invalid listen port or style ID")
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        parser.error("interval must be positive and finite")
+    args.log_levels = resolve_log(parser, args, config)
+    return args
+
+
+def main():
+    args = parse_args()
+    with service_instance("voicevox", args.replace) as instance:
+        run(args, instance)
+
+
+def run(args, instance):
+    setup_logging("voicevox", args.log_levels)
+    server = ThreadingHTTPServer((args.listen_host, args.listen_port), Handler)
+    configure_server(server, "voicevox")
+    for name in ("txt", "wav", "mp3", "done"):
+        path = server.file_root / name
+        path.mkdir(parents=True, exist_ok=True)
+        setattr(server, name, path)
+    server.engine = args.engine.rstrip("/")
+    server.player, server.interval = args.player, args.interval
+    server.main_style, server.sub_style = args.main, args.sub
+    server.names = Uuid7()
+    speech_stop = threading.Event()
+    server.speech_thread = threading.Thread(target=speech_loop, args=(server, speech_stop))
+    server.speech_thread.start()
+    stop, worker = start_queues(server)
+    text_stop, text_worker = start_text_worker(
+        server, lambda file, event: process_text(server, file, event), LOG
+    )
+    LOG.info("VOICEVOX API listening on %s:%d", *server.server_address)
+    log_web_ui(LOG, server)
+    instance.on_replace(server.shutdown)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        LOG.info("Stopping VOICEVOX API")
+    finally:
+        server.server_close()
+        text_stop.set()
+        text_worker.join()
+        stop.set()
+        worker.join()
+        speech_stop.set()
+        server.speech_thread.join()
+
+
+if __name__ == "__main__":
+    main()

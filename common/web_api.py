@@ -1,0 +1,458 @@
+"""Shared HTTP file and static-page handling for the independent services."""
+
+import json
+import logging
+import mimetypes
+import os
+import re
+import threading
+import tomllib
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SHARED_ROOT = Path(__file__).resolve().parent
+
+
+CHANNELS = ("server", "client", "system")
+LEVELS = {
+    "none": logging.CRITICAL + 1, "error": logging.ERROR, "warn": logging.WARNING,
+    "info": logging.INFO, "debug": logging.DEBUG, "all": logging.DEBUG,
+}
+# Console thresholds per log channel; the files always record everything.
+DEFAULT_CONSOLE = {"server": "warn", "client": "warn", "system": "info"}
+CONFIG_SECTIONS = {"irc", "hub", "sstp", "voicevox", "log"}
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+LOG_HEADER = re.compile(rb"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (DEBUG|INFO|WARNING|ERROR|CRITICAL) ")
+# Pages and assets shared by every service (served from the script directory).
+SHARED = {
+    "/_ui.js": "web_ui.js", "/_ui.css": "web_ui.css",
+    "/_log.js": "web_log.js", "/log.html": "web_log.html",
+}
+
+
+def prepare(service):
+    root = ROOT / "services" / service
+    for name in ("api", "log"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def add_log_argument(parser):
+    parser.add_argument(
+        "--log", action="append", metavar="CHANNEL=LEVEL",
+        help="console level per log: server|client|system = none|error|warn|info|debug|all "
+             "(repeatable; defaults: server=warn client=warn system=info; files record everything)",
+    )
+
+
+def resolve_log(parser, args, config):
+    """Merge console levels: built-in defaults, then the [log] table, then --log."""
+    levels = dict(DEFAULT_CONSOLE)
+    table = config.get("log", {})
+    if not isinstance(table, dict):
+        parser.error("[log] must be a table")
+    items = list(table.items())
+    for text in args.log or []:
+        name, separator, value = text.partition("=")
+        if not separator:
+            parser.error(f"--log expects CHANNEL=LEVEL, got: {text}")
+        items.append((name.strip(), value.strip()))
+    for name, value in items:
+        if name not in CHANNELS:
+            parser.error(f"unknown log channel: {name} (use {', '.join(CHANNELS)})")
+        if value not in LEVELS:
+            parser.error(f"invalid log level for {name}: {value} (use {', '.join(LEVELS)})")
+        levels[name] = value
+    return levels
+
+
+def load_config(parser, path, explicit=False):
+    try:
+        with path.open("rb") as file:
+            config = tomllib.load(file)
+    except FileNotFoundError:
+        if explicit:
+            parser.error(f"configuration file not found: {path}")
+        return {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        parser.error(f"cannot read configuration {path}: {error}")
+    unknown = set(config) - CONFIG_SECTIONS
+    if unknown:
+        parser.error(f"unknown configuration section: {sorted(unknown)[0]}")
+    return config
+
+
+def validate_http_url(value, allow_empty=False):
+    if allow_empty and value == "":
+        return
+    try:
+        url = urlsplit(value)
+        if url.scheme not in ("http", "https") or not url.hostname:
+            raise ValueError("invalid URL")
+        if url.port is not None and not 1 <= url.port <= 65535:
+            raise ValueError("invalid port")
+    except ValueError as error:
+        raise ValueError("must be a valid HTTP(S) URL") from error
+
+
+def setup_logging(service, levels):
+    """Give each channel its own file under log/ and a console handler at its own level."""
+    root = prepare(service)
+    formatter = logging.Formatter(LOG_FORMAT)
+    for channel in CHANNELS:
+        logger = logging.getLogger(f"{service}.{channel}")
+        logger.setLevel(logging.DEBUG)
+        logger.propagate = False
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            handler.close()
+        file_handler = logging.FileHandler(root / "log" / f"{channel}.log", encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        console = logging.StreamHandler()
+        console.setFormatter(formatter)
+        console.setLevel(LEVELS[levels[channel]])
+        logger.addHandler(file_handler)
+        logger.addHandler(console)
+
+
+def reverse_lines(path):
+    """Yield the lines of a file from last to first without reading it all."""
+    with path.open("rb") as file:
+        position = file.seek(0, 2)
+        carry = b""
+        first = True
+        while position > 0:
+            size = min(8192, position)
+            position -= size
+            file.seek(position)
+            parts = (file.read(size) + carry).split(b"\n")
+            carry, body = parts[0], parts[1:]
+            if first and body and body[-1] == b"":
+                body.pop()
+            first = False
+            yield from reversed(body)
+        if not first:
+            yield carry
+
+
+def select_log(path, tail, level):
+    """Return the last `tail` lines, or records at `level` or above, as bytes."""
+    picked, record, count = [], [], 0
+    threshold = None if level is None else LEVELS[level]
+    for line in reverse_lines(path):
+        if threshold is None:
+            picked.append(line)
+            count += 1
+        else:
+            record.append(line)
+            match = LOG_HEADER.match(line)
+            if not match:
+                continue
+            if getattr(logging, match.group(1).decode()) >= threshold:
+                picked.extend(record)
+                count += 1
+            record = []
+        if tail is not None and count >= tail:
+            break
+    picked.reverse()
+    return b"\n".join(picked) + (b"\n" if picked else b"")
+
+
+class PeerError(RuntimeError):
+    """A failed exchange with another party; expected and never fatal, so WARNING."""
+
+    level = logging.WARNING
+
+    def __init__(self, action, target, phase, cause=None):
+        text = f"{action} {target}: {phase}"
+        super().__init__(f"{text}: {cause}" if cause is not None else text)
+
+
+@contextmanager
+def peer(action, target, phase):
+    """Convert low-level failures inside the block into a PeerError naming the target."""
+    try:
+        yield
+    except PeerError:
+        raise
+    except HTTPError as error:
+        code = error.code
+        error.close()
+        raise PeerError(action, target, f"rejected with HTTP {code}") from error
+    except (OSError, ValueError) as error:
+        raise PeerError(action, target, phase, getattr(error, "reason", error)) from error
+
+
+def report(logger, error, context=None):
+    """The single place where failures are logged; the level comes from the error itself."""
+    level = getattr(error, "level", logging.ERROR)
+    channel = "client" if isinstance(error, PeerError) else "system"
+    target = logging.getLogger(f"{logger.name.split('.')[0]}.{channel}")
+    target.log(level, "%s: %s", context, error) if context else target.log(level, "%s", error)
+
+
+class WebFiles:
+    def log_request(self, code="-", size="-"):
+        status = int(code) if str(code).isdigit() else 0
+        level = logging.ERROR if status >= 500 else logging.WARNING if status >= 400 else logging.INFO
+        logging.getLogger(f"{self.service}.server").log(
+            level, "%s:%s - \"%s\" %s %s", *self.client_address[:2], self.requestline, code, size)
+
+    def log_error(self, fmt, *args):
+        logging.getLogger(f"{self.service}.server").warning("%s:%s - %s", *self.client_address[:2], fmt % args)
+
+    def file_root(self):
+        return getattr(self.server, "file_root", ROOT / "services" / self.service)
+
+    def file_path(self, area, name):
+        base = (self.file_root() / area).resolve()
+        if not name or "\x00" in name or "\\" in name:
+            raise ValueError("invalid path")
+        path = (base / name).resolve()
+        if not path.is_relative_to(base) or path == base:
+            raise ValueError("path outside directory")
+        return path
+
+    def send_data(self, status, data, content_type):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_query(self, area):
+        query = parse_qs(urlsplit(self.path).query)
+        tail = query.get("tail", [None])[0]
+        level = query.get("level", [None])[0]
+        if (tail is not None or level is not None) and area != "log":
+            raise ValueError("tail and level apply only to log files")
+        if tail is not None:
+            if not (tail.isascii() and tail.isdigit() and int(tail) > 0):
+                raise ValueError("tail must be a positive integer")
+            tail = int(tail)
+        if level is not None and level not in LEVELS:
+            raise ValueError(f"level must be one of: {', '.join(LEVELS)}")
+        return tail, level
+
+    def get_web_or_file(self):
+        path = unquote(urlsplit(self.path).path)
+        if path.startswith("/files/"):
+            parts = path.split("/", 3)
+            if len(parts) < 3 or parts[2] not in ("api", "log"):
+                self.reply(404, {"error": "not found"})
+                return
+            area = parts[2]
+            name = parts[3] if len(parts) == 4 else ""
+            if not name:
+                root = self.file_root() / area
+                try:
+                    names = sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
+                                   if p.is_file() and p.resolve().is_relative_to(root.resolve())
+                                   and (area != "api" or p.suffix == ".txt"))
+                except OSError as error:
+                    self.reply(500, {"error": str(error)})
+                    return
+                self.reply(200, {"files": names})
+                return
+            try:
+                tail, level = self.log_query(area)
+            except ValueError as error:
+                self.reply(400, {"error": str(error)})
+                return
+            try:
+                target = self.file_path(area, name)
+                if area == "api" and (Path(name).suffix != ".txt" or target.suffix != ".txt"):
+                    raise ValueError("api files must end in .txt")
+                if tail is not None or level is not None:
+                    data = select_log(target, tail, level)
+                else:
+                    data = target.read_bytes()
+            except ValueError as error:
+                self.reply(403, {"error": str(error)})
+                return
+            except FileNotFoundError:
+                self.reply(404, {"error": "file not found"})
+                return
+            except OSError as error:
+                self.reply(500, {"error": str(error)})
+                return
+            self.send_data(200, data, "text/plain; charset=utf-8")
+            return
+        if path in SHARED:
+            target = SHARED_ROOT / SHARED[path]
+        else:
+            try:
+                target = self.file_path("web", "index.html" if path == "/" else path.lstrip("/"))
+            except ValueError as error:
+                self.reply(403, {"error": str(error)})
+                return
+        try:
+            data = target.read_bytes()
+        except FileNotFoundError:
+            self.reply(404, {"error": "file not found"})
+            return
+        except OSError as error:
+            self.reply(500, {"error": str(error)})
+            return
+        content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self.send_data(200, data, content_type)
+
+    def write_file(self, operation):
+        path = unquote(urlsplit(self.path).path)
+        if not path.startswith("/files/api/"):
+            self.reply(404, {"error": "not found"})
+            return
+        try:
+            name = path[len("/files/api/"):]
+            target = self.file_path("api", name)
+            if Path(name).suffix != ".txt" or target.suffix != ".txt":
+                raise ValueError("api files must end in .txt")
+            if operation != "delete":
+                length = self.headers.get("Content-Length")
+                if length is None or not length.isascii() or not length.isdigit():
+                    raise ValueError("valid Content-Length required")
+                size = int(length)
+                data = self.rfile.read(size)
+                if len(data) != size:
+                    raise ValueError("incomplete request body")
+            with self.server.file_lock:
+                if operation == "delete":
+                    target.unlink()
+                else:
+                    with target.open("ab" if operation == "append" else "wb") as file:
+                        file.write(data)
+        except ValueError as error:
+            self.reply(400, {"error": str(error)})
+            return
+        except FileNotFoundError:
+            self.reply(404, {"error": "file or parent directory not found"})
+            return
+        except OSError as error:
+            self.reply(500, {"error": str(error)})
+            return
+        self.reply(200, {"status": "ok"})
+
+
+def configure_server(server, service):
+    server.file_root = prepare(service)
+    server.file_lock = threading.Lock()
+
+
+def log_web_ui(logger, server):
+    host, port = server.server_address
+    if host in ("0.0.0.0", "127.0.0.1"):
+        host = "localhost"
+    logger.info("Web UI: http://%s:%d/", host, port)
+
+
+def enqueue(server, name, body):
+    data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    with server.file_lock:
+        path = queue_path(server, name)
+        with path.open("ab") as file:
+            file.write(data)
+
+
+def escape_text(text):
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = "".join(c for c in text if c == "\n" or ord(c) >= 32 and ord(c) != 127)
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("\n", "\\n")
+
+
+def log_file_read(logger, name):
+    logging.getLogger(f"{logger.name.split('.')[0]}.server").info("Reading api/%s", name)
+
+
+def start_text_worker(server, process, logger):
+    stop = threading.Event()
+
+    def signature(stat):
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def run():
+        blocked = None
+        while not stop.wait(0.25):
+            try:
+                path = queue_path(server, "text.txt")
+                with server.file_lock:
+                    try:
+                        file = path.open("r", encoding="utf-8", newline=None)
+                    except FileNotFoundError:
+                        continue
+                with file:
+                    before = os.fstat(file.fileno())
+                    if signature(before) == blocked:
+                        continue
+                    log_file_read(logger, "text.txt")
+                    completed = process(file, stop)
+                    after = os.fstat(file.fileno())
+                if not completed:
+                    logger.warning("Processing text.txt interrupted; file retained")
+                    continue
+                with server.file_lock:
+                    current = path.stat()
+                    if signature(before) != signature(after) or signature(after) != signature(current):
+                        logger.error("text.txt changed during processing; file retained until changed")
+                        blocked = signature(current)
+                        continue
+                    path.unlink()
+                    blocked = None
+            except (OSError, UnicodeError, ValueError, RuntimeError) as error:
+                report(logger, error, "Failed to process text.txt; file retained until changed")
+                try:
+                    blocked = signature(path.stat())
+                except FileNotFoundError:
+                    blocked = None
+                except OSError as stat_error:
+                    report(logger, stat_error, "Could not inspect text.txt; worker stopped")
+                    stop.set()
+
+    thread = threading.Thread(target=run, name=f"{logger.name}-text-worker")
+    thread.start()
+    return stop, thread
+
+
+def queue_path(server, name):
+    base = (server.file_root / "api").resolve()
+    path = (base / name).resolve()
+    if not path.is_relative_to(base):
+        raise OSError("queue path outside api directory")
+    return path
+
+
+def start_worker(server, queues, logger):
+    stop = threading.Event()
+
+    def run():
+        while not stop.wait(0.25):
+            for name, process in queues.items():
+                try:
+                    with server.file_lock:
+                        path = queue_path(server, name)
+                        if not path.exists():
+                            continue
+                        with path.open("r+b") as file:
+                            data = file.read()
+                            last = data.rfind(b"\n")
+                            if last < 0:
+                                continue
+                            log_file_read(logger, name)
+                            file.seek(0)
+                            file.write(data[last + 1:])
+                            file.truncate()
+                    for line in data[:last].split(b"\n"):
+                        try:
+                            process(json.loads(line))
+                        except (ValueError, UnicodeError, OSError, RuntimeError) as error:
+                            report(logger, error, f"Failed to process {name}")
+                except OSError as error:
+                    report(logger, error, f"Failed to read queue {name}")
+
+    thread = threading.Thread(target=run, name=f"{logger.name}-file-worker")
+    thread.start()
+    return stop, thread

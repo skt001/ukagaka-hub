@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SSTP API</title>
+  <link rel="stylesheet" href="/_ui.css">
+  <script src="/_ui.js" defer></script>
+</head>
+<body data-service="sstp">
+  <header><h1>SSTP</h1><p>APIリファレンスとファイル操作</p></header>
+  <main>
+    <section>
+      <h2>平文を送る</h2>
+      <p><code>api/text.txt</code> に平文を書きます。全体をエスケープし、改行を <code>\n</code> に変換して <code>\0</code> と <code>\e</code> で囲み、<code>api/send.txt</code> に追加します。</p>
+      <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
+      <button id="plain-send">平文ファイルを作成・上書き</button><pre id="plain-result" aria-live="polite"></pre>
+      <p>処理中に上書きすると内容が失われたり重複したりする場合があります。前のファイルが消えるまで次を書かないでください。</p>
+    </section>
+    <section>
+      <h2>さくらスクリプトを送る</h2>
+      <p><code>POST /v1/send</code> — <code>api/send.txt</code> にJSONを1行追記します。下のファイル操作で同じJSONを改行付きで追記しても同じ処理になります。スクリプトには制御文字や実際の改行を使えません。</p>
+      <pre>curl -H 'Content-Type: application/json' -d '{"script":"\\0こんにちは\\e"}' http://127.0.0.1:8092/v1/send</pre>
+      <label>スクリプト<textarea id="send-value" rows="3">\0こんにちは\e</textarea></label>
+      <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
+      <p>ファイルをポーリングして、有効な送信先に送ります。VOICEVOX連携が有効な場合は、平文と話者区別をVOICEVOX担当に送ります。送信先が両方無効ならAPIは503を返し、ファイルは処理せず保持します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。送信結果は <code>client.log</code> を確認してください。</p>
+    </section>
+    <section id="files"></section>
+    <section><h2>状態</h2><p><a href="/health"><code>GET /health</code></a> — 稼働状態。送信先の稼働は保証しません。</p></section>
+  </main>
+</body>
+</html>

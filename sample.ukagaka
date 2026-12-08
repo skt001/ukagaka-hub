@@ -1,0 +1,61 @@
+# TOML: omit any setting to use its built-in default.
+[irc]
+# Forward IRC events to the HUB service.
+use_hub = true
+server = "dh.ircnet.ne.jp"
+port = 6697
+tls = true
+# If nick, username, or channel is omitted, its default is generated at startup.
+# nick = "uka_hub"
+username = "Ukagaka_HUB"
+realname = "Ukagaka HUB"
+channel = ["#ukagaka-hub"]
+# password_env = "IRC_PASSWORD"
+client_port = 16667
+listen_host = "0.0.0.0"
+listen_port = 8091
+hub_url = "http://127.0.0.1:8090"
+hub_timeout = 15
+connect_timeout = 15
+interval = 2
+
+[hub]
+# Forward HUB requests to the SSTP service.
+use_sstp = true
+# Include incoming private IRC messages.
+forward_private = true
+listen_host = "0.0.0.0"
+listen_port = 8090
+sstp_url = "http://127.0.0.1:8092"
+timeout = 10
+
+[sstp]
+# Send scripts to the SSTP target and/or text to the VOICEVOX service.
+use_target = true
+use_voicevox = true
+listen_host = "0.0.0.0"
+listen_port = 8092
+target_host = "127.0.0.1"
+target_port = 9821
+client_host = "127.0.0.1"
+client_port = 9801
+client_timeout = 5
+voicevox_url = "http://127.0.0.1:8093"
+sender = "UkagakaHub"
+charset = "UTF-8"
+timeout = 5
+
+[voicevox]
+listen_host = "0.0.0.0"
+listen_port = 8093
+engine = "http://127.0.0.1:50021"
+player = "auto"
+main = 108
+sub = 3
+interval = 1.0
+
+[log]
+# Console level per log: none, error, warn, info, debug, all (log files always record everything)
+server = "warn"
+client = "warn"
+system = "info"

@@ -1,0 +1,884 @@
+import argparse
+import asyncio
+import contextlib
+import io
+import importlib.util
+import json
+import logging
+import sys
+import socket
+import socketserver
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hub = load("hub")
+irc = load("irc")
+sstp = load("sstp")
+web_api = sys.modules["common.web_api"]
+
+
+def post(url, data):
+    request = Request(url, data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=3) as response:
+        return response.status, json.loads(response.read())
+
+
+class SilentSSTP(socketserver.BaseRequestHandler):
+    def handle(self):
+        time.sleep(1)
+
+
+class FakeSSTP(socketserver.BaseRequestHandler):
+    messages = []
+
+    def handle(self):
+        data = bytearray()
+        while b"\r\n\r\n" not in data:
+            part = self.request.recv(4096)
+            if not part:
+                return
+            data.extend(part)
+        self.messages.append(bytes(data))
+        self.request.sendall(b"SSTP/1.1 200 OK\r\n\r\n")
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def queues(self, server, module):
+        if module is hub:
+            server.use_sstp = True
+        elif module is sstp:
+            server.use_target = True
+            server.use_voicevox = False
+        root = Path(self.directory.name) / module.__name__
+        (root / "api").mkdir(parents=True)
+        server.file_root = root
+        server.file_lock = threading.Lock()
+        stop, thread = module.start_queues(server)
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+
+    def wait_messages(self, count):
+        deadline = time.monotonic() + 5
+        while len(FakeSSTP.messages) < count and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertGreaterEqual(len(FakeSSTP.messages), count)
+
+    def test_queue_reads_are_logged_once_per_consumed_batch(self):
+        root = Path(self.directory.name)
+        (root / "api").mkdir()
+        server = SimpleNamespace(file_root=root, file_lock=threading.Lock())
+        received = []
+        logger = logging.getLogger("file-log-test.system")
+        with self.assertLogs("file-log-test.server", level="INFO") as logs:
+            stop, thread = web_api.start_worker(server, {"command.txt": received.append}, logger)
+            try:
+                path = root / "api" / "command.txt"
+                path.write_text('{"line":"private', encoding="utf-8")
+                time.sleep(0.6)
+                self.assertEqual(logs.records, [])
+                with path.open("a", encoding="utf-8") as file:
+                    file.write('"}\n')
+                deadline = time.monotonic() + 3
+                while len(received) < 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(received), 1)
+                web_api.enqueue(server, "command.txt", {"line": "second"})
+                while len(received) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(received), 2)
+                time.sleep(0.3)
+            finally:
+                stop.set()
+                thread.join(3)
+        self.assertEqual([record.getMessage() for record in logs.records],
+                         ["Reading api/command.txt", "Reading api/command.txt"])
+        self.assertLess(logs.records[0].created, logs.records[1].created)
+
+    def test_plain_file_read_is_logged_without_content(self):
+        root = Path(self.directory.name)
+        (root / "api").mkdir()
+        server = SimpleNamespace(file_root=root, file_lock=threading.Lock())
+        path = root / "api" / "text.txt"
+        path.write_text("private content", encoding="utf-8")
+        logger = logging.getLogger("plain-log-test.system")
+        with self.assertLogs("plain-log-test.server", level="INFO") as logs:
+            stop, thread = web_api.start_text_worker(server, lambda file, stop: bool(file.read()), logger)
+            try:
+                deadline = time.monotonic() + 3
+                while path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(path.exists())
+            finally:
+                stop.set()
+                thread.join(3)
+        self.assertEqual([record.getMessage() for record in logs.records], ["Reading api/text.txt"])
+
+    def test_plain_sstp_file_is_converted_and_consumed(self):
+        FakeSSTP.messages = []
+        ghost = self.serve(socketserver.TCPServer(("127.0.0.1", 0), FakeSSTP))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), sstp.Handler)
+        self.addCleanup(server.server_close)
+        server.target_host, server.target_port = ghost.server_address
+        server.sender, server.charset, server.timeout = "test", "UTF-8", 2
+        self.queues(server, sstp)
+        stop, thread = web_api.start_text_worker(
+            server, lambda file, stop: sstp.process_text(server, file, stop), sstp.LOG
+        )
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        path = server.file_root / "api" / "text.txt"
+        path.write_text("hello\\world%\nnext", encoding="utf-8")
+        self.wait_messages(1)
+        self.assertIn(b"Script: \\0hello\\\\world\\%\\nnext\\e\r\n", FakeSSTP.messages[0])
+        self.assertFalse(path.exists())
+
+    def test_sstp_input_joins_existing_queue_and_returns_before_delivery(self):
+        FakeSSTP.messages = []
+        ghost = self.serve(socketserver.TCPServer(("127.0.0.1", 0), FakeSSTP))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), sstp.Handler)
+        self.addCleanup(server.server_close)
+        server.target_host, server.target_port = ghost.server_address
+        server.sender, server.charset, server.timeout = "test", "UTF-8", 2
+        server.input_timeout = 2
+        server.use_voicevox = False
+        self.queues(server, sstp)
+        input_server, thread = sstp.start_sstp_input(server, "127.0.0.1", 0)
+        self.addCleanup(thread.join)
+        self.addCleanup(input_server.server_close)
+        self.addCleanup(input_server.shutdown)
+
+        with socket.create_connection(input_server.server_address, timeout=2) as conn:
+            conn.sendall(
+                "SEND SSTP/1.1\r\n"
+                "Sender: outside\r\n"
+                "Script: \\0こんにちは\\e\r\n"
+                "Charset: UTF-8\r\n\r\n"
+                .encode()
+            )
+            response = conn.recv(4096)
+
+        self.assertTrue(response.startswith(b"SSTP/1.1 200 OK\r\n"))
+        self.wait_messages(1)
+        self.assertIn(
+            b"Script: \\0\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf\\e\r\n",
+            FakeSSTP.messages[0],
+        )
+
+    def test_sstp_input_decodes_charset_and_rejects_invalid_requests(self):
+        root = Path(self.directory.name) / "sstp"
+        (root / "api").mkdir(parents=True)
+        server = SimpleNamespace(
+            file_root=root, file_lock=threading.Lock(), input_timeout=2,
+            use_target=True, use_voicevox=False,
+        )
+        input_server, thread = sstp.start_sstp_input(server, "127.0.0.1", 0)
+        self.addCleanup(thread.join)
+        self.addCleanup(input_server.server_close)
+        self.addCleanup(input_server.shutdown)
+
+        with socket.create_connection(input_server.server_address, timeout=2) as conn:
+            request = (
+                b"SEND SSTP/1.1\r\nScript: "
+                + r"\0こんにちは\e".encode("shift_jis")
+                + b"\r\nCharset: Shift_JIS\r\n\r\n"
+            )
+            conn.sendall(request)
+            response = conn.recv(4096)
+        self.assertTrue(response.startswith(b"SSTP/1.1 200 OK\r\n"))
+        queued = json.loads((root / "api" / "send.txt").read_text())
+        self.assertEqual(queued["script"], r"\0こんにちは\e")
+
+        with socket.create_connection(input_server.server_address, timeout=2) as conn:
+            conn.sendall(b"SEND SSTP/1.1\r\nCharset: UTF-8\r\n\r\n")
+            response = conn.recv(4096)
+        self.assertTrue(response.startswith(b"SSTP/1.1 400 Bad Request\r\n"))
+
+    def test_sstp_input_rejects_port_already_in_use(self):
+        occupied = socketserver.TCPServer(("127.0.0.1", 0), socketserver.BaseRequestHandler)
+        self.addCleanup(occupied.server_close)
+        server = SimpleNamespace()
+        with self.assertRaises(OSError):
+            sstp.start_sstp_input(server, *occupied.server_address)
+
+    def test_plain_irc_file_queues_lines_with_interval(self):
+        root = Path(self.directory.name)
+        (root / "api").mkdir()
+        server = SimpleNamespace(file_root=root, file_lock=threading.Lock(),
+                                 bot=SimpleNamespace(args=SimpleNamespace(
+                                     channel=["#one", "#two"], interval=0.3)))
+        path = root / "api" / "text.txt"
+        path.write_text("hello\n\nworld\n", encoding="utf-8")
+        stop, thread = web_api.start_text_worker(
+            server, lambda file, stop: irc.process_text(server, file, stop), irc.LOG
+        )
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        queue = root / "api" / "command.txt"
+        deadline = time.monotonic() + 3
+        while not queue.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(path.exists())
+        self.assertEqual(len(queue.read_text().splitlines()), 1)
+        while path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(path.exists())
+        self.assertEqual([json.loads(line)["line"] for line in queue.read_text().splitlines()],
+                         ["PRIVMSG #one :hello", "PRIVMSG #one :world"])
+
+    def test_changed_plain_file_is_retained_until_changed_again(self):
+        root = Path(self.directory.name)
+        (root / "api").mkdir()
+        server = SimpleNamespace(file_root=root, file_lock=threading.Lock())
+        path = root / "api" / "text.txt"
+        path.write_text("old", encoding="utf-8")
+        started, resume = threading.Event(), threading.Event()
+
+        def process(file, stop):
+            file.read()
+            started.set()
+            resume.wait(2)
+            return True
+
+        with self.assertLogs("file-test", level="ERROR") as logs:
+            stop, thread = web_api.start_text_worker(server, process, logging.getLogger("file-test"))
+            self.assertTrue(started.wait(2))
+            path.write_text("new content", encoding="utf-8")
+            resume.set()
+            time.sleep(0.35)
+            stop.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(path.read_text(), "new content")
+        self.assertIn("changed during processing", logs.output[0])
+
+    def serve(self, server):
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_hub_to_sstp_end_to_end_and_invalid_input(self):
+        FakeSSTP.messages = []
+        ghost = self.serve(socketserver.TCPServer(("127.0.0.1", 0), FakeSSTP))
+        sstp_server = ThreadingHTTPServer(("127.0.0.1", 0), sstp.Handler)
+        sstp_server.target_host = "127.0.0.1"
+        sstp_server.target_port = ghost.server_address[1]
+        sstp_server.sender = "test"
+        sstp_server.charset = "UTF-8"
+        sstp_server.timeout = 2
+        self.queues(sstp_server, sstp)
+        self.serve(sstp_server)
+        hub_server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
+        hub_server.sstp_url = f"http://127.0.0.1:{sstp_server.server_address[1]}"
+        hub_server.timeout = 3
+        hub_server.forward_private = False
+        self.queues(hub_server, hub)
+        self.serve(hub_server)
+        url = f"http://127.0.0.1:{hub_server.server_address[1]}"
+        status, response = post(url + "/v1/events/irc", {
+            "nickname": "alice", "target": "#test", "text": r"hello \e%",
+            "private": False,
+        })
+        self.assertEqual(status, 202)
+        self.assertEqual(response["status"], "queued")
+        self.wait_messages(1)
+        self.assertIn(b"Script: \\1[#test] alice: hello \\\\e\\%\\e\r\n", FakeSSTP.messages[0])
+        status, response = post(url + "/v1/events/irc", {
+            "nickname": "alice", "target": "bot", "text": "secret", "private": True,
+        })
+        self.assertEqual(response["status"], "queued")
+        time.sleep(0.4)
+        self.assertEqual(len(FakeSSTP.messages), 1)
+        hub_server.forward_private = True
+        status, response = post(url + "/v1/events/irc", {
+            "nickname": "alice", "target": "bot", "text": r"private \e%",
+            "private": True,
+        })
+        self.assertEqual(status, 202)
+        self.assertEqual(response["status"], "queued")
+        self.wait_messages(2)
+        self.assertIn(b"Script: \\1[DM] alice: private \\\\e\\%\\e\r\n", FakeSSTP.messages[1])
+        status, response = post(url + "/v1/events/irc", {
+            "nickname": "bot", "target": "#test", "text": r"own \e%",
+            "private": False, "own": True,
+        })
+        self.assertEqual(status, 202)
+        self.wait_messages(3)
+        self.assertIn(b"Script: \\0own \\\\e\\%\\e\r\n", FakeSSTP.messages[2])
+        with self.assertRaises(HTTPError) as error:
+            post(url + "/v1/send", {"text": ""})
+        self.assertEqual(error.exception.code, 400)
+        error.exception.close()
+
+    def test_sstp_rejects_header_injection(self):
+        with self.assertRaises(ValueError):
+            sstp.send_sstp("127.0.0.1", 9801, "test", "UTF-8", 1, "bad\r\nX: injected")
+
+    def test_sstp_failures_name_target_and_phase(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with self.assertRaisesRegex(web_api.PeerError, f"SSTP 127.0.0.1:{port}: connect failed"):
+            sstp.send_sstp("127.0.0.1", port, "test", "UTF-8", 1, "\\0hi\\e")
+        silent = self.serve(socketserver.TCPServer(("127.0.0.1", 0), SilentSSTP))
+        port = silent.server_address[1]
+        with self.assertRaisesRegex(web_api.PeerError, f"SSTP 127.0.0.1:{port}: no response: timed out"):
+            sstp.send_sstp("127.0.0.1", port, "test", "UTF-8", 0.3, "\\0hi\\e")
+
+    def test_log_levels_merge_defaults_config_and_cli(self):
+        parser = argparse.ArgumentParser()
+        web_api.add_log_argument(parser)
+        args = parser.parse_args(["--log", "client=error", "--log", "system=all"])
+        levels = web_api.resolve_log(parser, args, {"log": {"server": "none", "client": "info"}})
+        self.assertEqual(levels, {"server": "none", "client": "error", "system": "all"})
+        for bad in (["--log", "bogus=info"], ["--log", "client=worn"], ["--log", "client"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                web_api.resolve_log(parser, parser.parse_args(bad), {})
+
+    def test_setup_logging_writes_each_channel_to_its_file(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(web_api, "ROOT", Path(directory)):
+            web_api.setup_logging("svc", {"server": "none", "client": "none", "system": "none"})
+            for channel in web_api.CHANNELS:
+                logging.getLogger(f"svc.{channel}").info("hello %s", channel)
+            for handler in [h for c in web_api.CHANNELS for h in logging.getLogger(f"svc.{c}").handlers]:
+                handler.flush()
+            for channel in web_api.CHANNELS:
+                self.assertIn(
+                    f"hello {channel}",
+                    (Path(directory) / "services/svc/log" / f"{channel}.log").read_text(),
+                )
+                logger = logging.getLogger(f"svc.{channel}")
+                for handler in list(logger.handlers):
+                    logger.removeHandler(handler)
+                    handler.close()
+
+    def test_web_ui_log_uses_reachable_host_and_actual_port(self):
+        logger = logging.getLogger("web-ui-test")
+        for address, url in (
+            (("0.0.0.0", 9123), "http://localhost:9123/"),
+            (("127.0.0.1", 9124), "http://localhost:9124/"),
+            (("192.0.2.10", 9125), "http://192.0.2.10:9125/"),
+        ):
+            with self.subTest(address=address), self.assertLogs(logger, level="INFO") as logs:
+                web_api.log_web_ui(logger, SimpleNamespace(server_address=address))
+            self.assertEqual(logs.records[0].getMessage(), f"Web UI: {url}")
+
+    def test_report_level_comes_from_error(self):
+        log = logging.getLogger("report-test")
+        with self.assertLogs(log, "WARNING") as logs:
+            web_api.report(log, web_api.PeerError("X", "h:1", "no response"), "ctx")
+            web_api.report(log, OSError("disk"), "ctx")
+        self.assertEqual([r.levelname for r in logs.records], ["WARNING", "ERROR"])
+
+    def test_hub_without_sstp_logs_delivery_error(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
+        server.sstp_url = f"http://127.0.0.1:{port}"
+        server.timeout = 1
+        server.forward_private = False
+        self.queues(server, hub)
+        self.serve(server)
+        with self.assertLogs("hub", level="WARNING") as logs:
+            status, response = post(f"http://127.0.0.1:{server.server_address[1]}/v1/send", {"text": "hello"})
+            self.assertEqual((status, response), (202, {"status": "queued"}))
+            time.sleep(0.5)
+        self.assertIn(f"WARNING:hub.client:Failed to process send.txt: SSTP service 127.0.0.1:{port}:", logs.output[0])
+
+    def test_disabled_hub_retains_files_and_rejects_api(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
+        root = Path(self.directory.name) / "hub-disabled"
+        (root / "api").mkdir(parents=True)
+        server.file_root, server.file_lock = root, threading.Lock()
+        server.use_sstp = False
+        queued = {"send.txt": '{"text":"hello"}\n',
+                  "events.txt": '{"nickname":"alice","target":"#a","text":"hi","private":false}\n'}
+        for name, contents in queued.items():
+            (root / "api" / name).write_text(contents, encoding="utf-8")
+        stop, thread = hub.start_queues(server)
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        self.serve(server)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        for path, body in (("/v1/send", {"text": "hello"}),
+                           ("/v1/events/irc", {"nickname": "alice", "target": "#a",
+                                               "text": "hi", "private": False})):
+            with self.assertRaises(HTTPError) as error:
+                post(base + path, body)
+            self.assertEqual(error.exception.code, 503)
+            self.assertIn("disabled", error.exception.read().decode())
+            error.exception.close()
+        time.sleep(0.35)
+        for name, contents in queued.items():
+            self.assertEqual((root / "api" / name).read_text(encoding="utf-8"), contents)
+
+    def test_sstp_disabled_targets_reject_http_and_sstp_and_retain_queue(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), sstp.Handler)
+        root = Path(self.directory.name) / "sstp-disabled"
+        (root / "api").mkdir(parents=True)
+        server.file_root, server.file_lock = root, threading.Lock()
+        server.use_target, server.use_voicevox, server.input_timeout = False, False, 2
+        queue = root / "api" / "send.txt"
+        queue.write_text('{"script":"\\\\0hello\\\\e"}\n', encoding="utf-8")
+        stop, thread = sstp.start_queues(server)
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        self.serve(server)
+        input_server, input_thread = sstp.start_sstp_input(server, "127.0.0.1", 0)
+        self.addCleanup(input_thread.join)
+        self.addCleanup(input_server.server_close)
+        self.addCleanup(input_server.shutdown)
+        with self.assertRaises(HTTPError) as error:
+            post(f"http://127.0.0.1:{server.server_address[1]}/v1/send", {"script": r"\0hi\e"})
+        self.assertEqual(error.exception.code, 503)
+        error.exception.close()
+        with socket.create_connection(input_server.server_address, timeout=2) as conn:
+            conn.sendall(b"SEND SSTP/1.1\r\nScript: \\0hi\\e\r\n\r\n")
+            self.assertTrue(conn.recv(4096).startswith(b"SSTP/1.1 503 "))
+        time.sleep(0.35)
+        self.assertEqual(queue.read_text(encoding="utf-8"), '{"script":"\\\\0hello\\\\e"}\n')
+
+    def test_direct_and_http_queue_inputs_match_and_partial_line_waits(self):
+        FakeSSTP.messages = []
+        ghost = self.serve(socketserver.TCPServer(("127.0.0.1", 0), FakeSSTP))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), sstp.Handler)
+        server.target_host = "127.0.0.1"
+        server.target_port = ghost.server_address[1]
+        server.sender, server.charset, server.timeout = "test", "UTF-8", 2
+        self.queues(server, sstp)
+        self.serve(server)
+        queue = server.file_root / "api" / "send.txt"
+        with queue.open("ab") as file:
+            file.write(b'{"script":"\\\\0hello\\\\e"}')
+        time.sleep(0.4)
+        self.assertEqual(FakeSSTP.messages, [])
+        with queue.open("ab") as file:
+            file.write(b"\n")
+        self.wait_messages(1)
+        status, _ = post(f"http://127.0.0.1:{server.server_address[1]}/v1/send",
+                         {"script": r"\0hello\e"})
+        self.assertEqual(status, 202)
+        self.wait_messages(2)
+        self.assertEqual(FakeSSTP.messages[0], FakeSSTP.messages[1])
+
+    def test_hub_file_and_http_send_use_same_path(self):
+        FakeSSTP.messages = []
+        ghost = self.serve(socketserver.TCPServer(("127.0.0.1", 0), FakeSSTP))
+        sstp_server = ThreadingHTTPServer(("127.0.0.1", 0), sstp.Handler)
+        sstp_server.target_host, sstp_server.target_port = "127.0.0.1", ghost.server_address[1]
+        sstp_server.sender, sstp_server.charset, sstp_server.timeout = "test", "UTF-8", 2
+        self.queues(sstp_server, sstp)
+        self.serve(sstp_server)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
+        server.sstp_url = f"http://127.0.0.1:{sstp_server.server_address[1]}"
+        server.timeout, server.forward_private = 2, True
+        self.queues(server, hub)
+        self.serve(server)
+        queue = server.file_root / "api" / "send.txt"
+        queue.write_text('{"text":"hello"}\n', encoding="utf-8")
+        self.wait_messages(1)
+        post(f"http://127.0.0.1:{server.server_address[1]}/v1/send", {"text": "hello"})
+        self.wait_messages(2)
+        self.assertEqual(FakeSSTP.messages[0], FakeSSTP.messages[1])
+        event = {"nickname": "alice", "target": "#test", "text": "event", "private": False}
+        (server.file_root / "api" / "events.txt").write_text(json.dumps(event) + "\n", encoding="utf-8")
+        self.wait_messages(3)
+        post(f"http://127.0.0.1:{server.server_address[1]}/v1/events/irc", event)
+        self.wait_messages(4)
+        self.assertEqual(FakeSSTP.messages[2], FakeSSTP.messages[3])
+
+    def test_bad_queue_line_is_logged_and_following_line_is_processed(self):
+        FakeSSTP.messages = []
+        ghost = self.serve(socketserver.TCPServer(("127.0.0.1", 0), FakeSSTP))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), sstp.Handler)
+        self.addCleanup(server.server_close)
+        server.target_host, server.target_port = "127.0.0.1", ghost.server_address[1]
+        server.sender, server.charset, server.timeout = "test", "UTF-8", 2
+        self.queues(server, sstp)
+        with self.assertLogs("sstp", level="ERROR") as logs:
+            (server.file_root / "api" / "send.txt").write_bytes(
+                b'invalid json\n{"script":"\\\\0hello\\\\e"}\n'
+            )
+            self.wait_messages(1)
+        self.assertIn("Failed to process send.txt", logs.output[0])
+
+    def test_log_reads_support_tail_and_level(self):
+        stamp = "2026-12-06 12:00:00,000"
+        lines = [f"{stamp} INFO line{i} " + "x" * 300 for i in range(100)]
+        lines.insert(50, f"{stamp} ERROR boom")
+        lines.insert(51, "  continued detail")
+        lines.append(f"{stamp} WARNING last")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("web", "log", "api"):
+                (root / name).mkdir()
+            (root / "log" / "client.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (root / "log" / "empty.log").write_text("", encoding="utf-8")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), sstp.Handler)
+            server.file_root = root
+            server.file_lock = threading.Lock()
+            self.serve(server)
+            base = f"http://127.0.0.1:{server.server_address[1]}/files/log/"
+
+            def get(name):
+                with urlopen(base + name, timeout=3) as response:
+                    return response.read().decode().splitlines()
+
+            self.assertEqual(get("client.log?tail=2"), lines[-2:])
+            self.assertEqual(get("client.log"), lines)
+            self.assertEqual(get("client.log?level=warn"), lines[50:52] + lines[-1:])
+            self.assertEqual(get("client.log?level=warn&tail=1"), lines[-1:])
+            self.assertEqual(get("client.log?level=error"), lines[50:52])
+            self.assertEqual(get("client.log?level=none"), [])
+            self.assertEqual(get("empty.log?tail=5"), [])
+            for bad in ("tail=0", "tail=x", "level=worn"):
+                with self.subTest(bad=bad), self.assertRaises(HTTPError) as error:
+                    get("client.log?" + bad)
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+            with self.assertRaises(HTTPError) as error:
+                urlopen(base.replace("/log/", "/api/") + "x.txt?tail=1", timeout=3)
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+            with urlopen(base.replace("/files/log/", "/log.html"), timeout=3) as response:
+                self.assertIn(b"log-fetch", response.read())
+
+    def test_file_apis_are_confined_and_preserve_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("web", "log", "api"):
+                (root / name).mkdir()
+            (root / "web" / "index.html").write_text("index", encoding="utf-8")
+            (root / "log" / "service.log").write_text("log", encoding="utf-8")
+            (root / "api" / "escape.txt").symlink_to(root / "log" / "service.log")
+            for handler in (hub.Handler, irc.Handler, sstp.Handler):
+                with self.subTest(service=handler.service):
+                    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                    server.file_root = root
+                    server.file_lock = threading.Lock()
+                    self.serve(server)
+                    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+                    def call(path, method="GET", data=None):
+                        with urlopen(Request(base + path, data=data, method=method), timeout=3) as response:
+                            return response.read()
+
+                    self.assertEqual(call("/"), b"index")
+                    self.assertEqual(call("/files/log/service.log"), b"log")
+                    call("/files/api/data.txt", "PUT", b"\xff\x00")
+                    call("/files/api/data.txt", "POST", b"tail")
+                    self.assertEqual(call("/files/api/data.txt"), b"\xff\x00tail")
+                    self.assertEqual(json.loads(call("/files/api/"))["files"], ["data.txt"])
+                    for path, method, data in (
+                        ("/files/api/data.py", "PUT", b"bad"),
+                        ("/files/log/service.log", "PUT", b"bad"),
+                        ("/files/api/%2e%2e/log/service.log", "PUT", b"bad"),
+                        ("/files/api/escape.txt", "PUT", b"bad"),
+                        ("/index.html", "DELETE", None),
+                    ):
+                        with self.subTest(path=path), self.assertRaises(HTTPError) as error:
+                            call(path, method, data)
+                        error.exception.close()
+                    call("/files/api/data.txt", "DELETE")
+                    self.assertEqual((root / "log" / "service.log").read_text(), "log")
+                    self.assertEqual((root / "web" / "index.html").read_text(), "index")
+
+
+class IRCTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disabled_hub_does_not_enqueue_incoming_or_own_events(self):
+        args = SimpleNamespace(nick="bot", username="test", use_hub=False,
+                               hub_url="http://127.0.0.1:1", hub_timeout=1)
+        bot = irc.IRC(args)
+        bot.enqueue_event("alice", "#test", "incoming", False)
+        bot.enqueue_event("bot", "#test", "own", False, own=True)
+        self.assertTrue(bot.events.empty())
+
+    async def test_initial_connect_failure_retries_instead_of_stopping(self):
+        class StopRetry(Exception):
+            pass
+
+        args = SimpleNamespace(
+            server="irc.example", port=6697, tls=False, nick="bot",
+            username="bot", password_env=None, realname="test", channel=[],
+            connect_timeout=15,
+        )
+        bot = irc.IRC(args)
+
+        async def stop_sleep(delay):
+            self.assertEqual(delay, 1)
+            raise StopRetry
+
+        with patch.object(
+            irc.asyncio, "open_connection",
+            side_effect=ConnectionRefusedError("refused"),
+        ) as connect, patch.object(irc.asyncio, "sleep", new=stop_sleep):
+            with self.assertRaises(StopRetry):
+                await bot.run_upstream()
+        connect.assert_awaited_once()
+
+    async def test_queued_command_uses_normal_irc_send(self):
+        sent = []
+
+        async def send_command(line):
+            sent.append(line)
+
+        server = SimpleNamespace(bot=SimpleNamespace(send_command=send_command),
+                                 loop=asyncio.get_running_loop())
+        await asyncio.to_thread(irc.process_queued_command, server, {"line": "PRIVMSG #one :hello"})
+        self.assertEqual(sent, ["PRIVMSG #one :hello"])
+
+    async def test_http_command_sends_and_forwards_own_message(self):
+        args = SimpleNamespace(nick="bot", username="test", use_hub=True, hub_url="http://hub", hub_timeout=1)
+        bot = irc.IRC(args)
+        bot.registered = True
+        lines = []
+
+        async def send_upstream(line):
+            lines.append(line)
+        bot.send_upstream = send_upstream
+        server = ThreadingHTTPServer(("127.0.0.1", 0), irc.Handler)
+        server.bot = bot
+        server.loop = asyncio.get_running_loop()
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1/command"
+        try:
+            status, response = await asyncio.to_thread(post, url, {"line": "PRIVMSG #test :hello"})
+            self.assertEqual((status, response), (200, {"status": "sent"}))
+            self.assertEqual(lines, ["PRIVMSG #test :hello"])
+            self.assertEqual(bot.events.get_nowait()["own"], True)
+            bot.registered = False
+            with self.assertRaises(HTTPError) as error:
+                await asyncio.to_thread(post, url, {"line": "PRIVMSG #test :later"})
+            self.assertEqual(error.exception.code, 502)
+            error.exception.close()
+        finally:
+            await asyncio.to_thread(server.shutdown)
+            server.server_close()
+            thread.join()
+
+    async def test_upstream_event_crosses_all_three_services(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        FakeSSTP.messages = []
+        ghost = socketserver.TCPServer(("127.0.0.1", 0), FakeSSTP)
+        ghost_thread = threading.Thread(target=ghost.serve_forever)
+        ghost_thread.start()
+        sstp_server = ThreadingHTTPServer(("127.0.0.1", 0), sstp.Handler)
+        sstp_server.target_host = "127.0.0.1"
+        sstp_server.target_port = ghost.server_address[1]
+        sstp_server.sender = "test"
+        sstp_server.charset = "UTF-8"
+        sstp_server.timeout = 2
+        sstp_server.use_target, sstp_server.use_voicevox = True, False
+        sstp_server.file_root = Path(directory.name) / "sstp"
+        (sstp_server.file_root / "api").mkdir(parents=True)
+        sstp_server.file_lock = threading.Lock()
+        sstp_stop, sstp_worker = sstp.start_queues(sstp_server)
+        sstp_thread = threading.Thread(target=sstp_server.serve_forever)
+        sstp_thread.start()
+        hub_server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
+        hub_server.sstp_url = f"http://127.0.0.1:{sstp_server.server_address[1]}"
+        hub_server.timeout = 3
+        hub_server.forward_private = False
+        hub_server.use_sstp = True
+        hub_server.file_root = Path(directory.name) / "hub"
+        (hub_server.file_root / "api").mkdir(parents=True)
+        hub_server.file_lock = threading.Lock()
+        hub_stop, hub_worker = hub.start_queues(hub_server)
+        hub_thread = threading.Thread(target=hub_server.serve_forever)
+        hub_thread.start()
+
+        got_join = asyncio.Event()
+        upstream_done = asyncio.Event()
+        upstream_lines = []
+
+        async def upstream(reader, writer):
+            try:
+                upstream_lines.append((await reader.readline()).decode().strip())
+                upstream_lines.append((await reader.readline()).decode().strip())
+                writer.write(b":server 001 bot :welcome\r\n")
+                await writer.drain()
+                upstream_lines.append((await reader.readline()).decode().strip())
+                writer.write(
+                    b":bot!u@host JOIN :#test\r\n"
+                    b":server 353 bot = #test :bot @alice\r\n"
+                    b":server 366 bot #test :end\r\n"
+                    b":alice!u@host PRIVMSG #test :hello\r\n"
+                )
+                await writer.drain()
+                got_join.set()
+                while line := await reader.readline():
+                    upstream_lines.append(line.decode().strip())
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                upstream_done.set()
+
+        irc_server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+        args = SimpleNamespace(
+            server="127.0.0.1", port=irc_server.sockets[0].getsockname()[1],
+            tls=False, nick="bot", username="test", realname="test",
+            password_env=None, channel=["#test"],
+            use_hub=True,
+            hub_url=f"http://127.0.0.1:{hub_server.server_address[1]}",
+            hub_timeout=3,
+        )
+        bot = irc.IRC(args)
+        upstream_task = asyncio.create_task(bot.run_upstream())
+        event_task = asyncio.create_task(bot.event_sender())
+        try:
+            await asyncio.wait_for(got_join.wait(), 2)
+            for _ in range(250):
+                if FakeSSTP.messages:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(FakeSSTP.messages, "IRC event did not reach SSTP")
+            self.assertIn(b"Script: \\1[#test] alice: hello\\e\r\n", FakeSSTP.messages[0])
+            self.assertEqual(upstream_lines[:3], [
+                "NICK bot", "USER test 0 * :test", "JOIN #test",
+            ])
+        finally:
+            upstream_task.cancel()
+            event_task.cancel()
+            await asyncio.gather(upstream_task, event_task, return_exceptions=True)
+            await asyncio.wait_for(upstream_done.wait(), 2)
+            irc_server.close()
+            await irc_server.wait_closed()
+            hub_stop.set()
+            sstp_stop.set()
+            await asyncio.to_thread(hub_worker.join)
+            await asyncio.to_thread(sstp_worker.join)
+            for server, thread in (
+                (hub_server, hub_thread), (sstp_server, sstp_thread), (ghost, ghost_thread)
+            ):
+                await asyncio.to_thread(server.shutdown)
+                server.server_close()
+                thread.join()
+
+    async def test_stopping_sends_quit_and_waits_for_server_close(self):
+        received = []
+        done = asyncio.Event()
+
+        async def upstream(reader, writer):
+            try:
+                while line := await reader.readline():
+                    received.append(line.decode().strip())
+                    if line.startswith(b"USER "):
+                        writer.write(b":server 001 bot :welcome\r\n")
+                        await writer.drain()
+                    if line.startswith(b"QUIT"):
+                        writer.write(b"ERROR :Closing Link\r\n")
+                        await writer.drain()
+                        break
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                done.set()
+
+        server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+        args = SimpleNamespace(
+            server="127.0.0.1", port=server.sockets[0].getsockname()[1],
+            tls=False, nick="bot", username="test", realname="test",
+            password_env=None, channel=[], use_hub=False, hub_url="http://hub", hub_timeout=1,
+        )
+        bot = irc.IRC(args)
+        task = asyncio.create_task(bot.run_upstream())
+        try:
+            for _ in range(100):
+                if bot.registered:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(bot.registered)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(done.wait(), 3)
+            self.assertIn("QUIT :Shutting down", received)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    async def test_client_registers_sees_channel_and_sends_commands(self):
+        args = SimpleNamespace(nick="bot", username="test", use_hub=False, hub_url="http://hub", hub_timeout=1)
+        bot = irc.IRC(args)
+        upstream = []
+        bot.registered = True
+        bot.joined["#test"] = "#test"
+        bot.members["#test"] = {"bot": "bot", "alice": "@alice"}
+        bot.topics["#test"] = "topic"
+
+        async def send_upstream(line):
+            upstream.append(line)
+        bot.send_upstream = send_upstream
+        server = await asyncio.start_server(bot.client_session, "127.0.0.1", 0)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+        try:
+            writer.write(b"CAP LS 302\r\nNICK guest\r\nUSER guest 0 * :guest\r\nCAP END\r\n")
+            await writer.drain()
+            lines = [(await asyncio.wait_for(reader.readline(), 2)).decode().strip() for _ in range(8)]
+            self.assertIn(":hub CAP * LS :", lines)
+            self.assertIn(":guest!test@hub NICK :bot", lines)
+            self.assertIn(":hub 332 bot #test :topic", lines)
+            self.assertIn(":hub 353 bot = #test :bot @alice", lines)
+            writer.write(b"PRIVMSG #test :hello\r\nWHO #test\r\nPING :test\r\n")
+            await writer.drain()
+            self.assertEqual((await asyncio.wait_for(reader.readline(), 2)).strip(), b":hub PONG hub :test")
+            self.assertEqual(upstream, ["PRIVMSG #test :hello", "WHO #test"])
+            await bot.handle_upstream(":alice!u@host PRIVMSG #test :hello")
+            self.assertEqual(
+                (await asyncio.wait_for(reader.readline(), 2)).strip(),
+                b":alice!u@host PRIVMSG #test :hello",
+            )
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            server.close()
+            await server.wait_closed()
+
+    async def test_hub_unavailable_does_not_stop_irc(self):
+        args = SimpleNamespace(nick="bot", username="test", use_hub=True, hub_url="http://127.0.0.1:1", hub_timeout=0.2)
+        bot = irc.IRC(args)
+        task = asyncio.create_task(bot.event_sender())
+        try:
+            bot.enqueue_event("alice", "#test", "hello", False)
+            with self.assertLogs("irc", level="WARNING"):
+                await asyncio.wait_for(bot.events.join(), 2)
+            self.assertFalse(task.done())
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+
+if __name__ == "__main__":
+    unittest.main()
