@@ -30,7 +30,7 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
-        for name in ("hub.py", "irc.py", "sstp.py", "voicevox.py"):
+        for name in ("hub.py", "irc.py", "sstp.py", "voice.py"):
             shutil.copy2(ROOT / name, root / name)
         shutil.copytree(ROOT / "common", root / "common",
                         ignore=shutil.ignore_patterns("__pycache__"))
@@ -53,7 +53,7 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.05)
             self.fail("service did not start")
 
-        for service in ("hub", "irc", "sstp", "voicevox"):
+        for service in ("hub", "irc", "sstp", "voice"):
             with self.subTest(service=service):
                 args = ["--listen-host", "127.0.0.1", "--listen-port", str(http_port)]
                 if service == "irc":
@@ -148,7 +148,7 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
             f"[irc]\nlisten_port = {irc}\nclient_port = {client}\n"
             f"server = '127.0.0.1'\nport = {upstream}\ntls = false\nuse_hub = false\n"
             f"[sstp]\nlisten_port = {sstp}\nclient_port = {input_port}\nuse_target = false\n"
-            f"[voicevox]\nlisten_port = {voice}\n", encoding="utf-8"
+            f"[voice]\nlisten_port = {voice}\n", encoding="utf-8"
         )
 
         async def start():
@@ -188,11 +188,11 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_each_service_logs_reachable_web_ui_on_startup(self):
         root = self.deployment()
-        for service in ("hub", "irc", "sstp", "voicevox"):
+        for service in ("hub", "irc", "sstp", "voice"):
             shutil.copytree(ROOT / "services" / service / "web",
                             root / "services" / service / "web")
         http_port, client_port, upstream_port = available_ports(3)
-        for service in ("hub", "irc", "sstp", "voicevox"):
+        for service in ("hub", "irc", "sstp", "voice"):
             with self.subTest(service=service):
                 args = ["--listen-host", "0.0.0.0", "--listen-port", str(http_port)]
                 if service == "irc":
@@ -230,7 +230,7 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         root = self.deployment()
         http_port, client_port = available_ports(2)
         (root / ".ukagaka").write_text(
-            f"[sstp]\nuse_target = false\nuse_voicevox = false\n"
+            f"[sstp]\nuse_target = false\nuse_voice = false\n"
             f"listen_port = {http_port}\nclient_port = {client_port}\n",
             encoding="utf-8",
         )

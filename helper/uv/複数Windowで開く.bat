@@ -16,5 +16,5 @@ if errorlevel 1 (
 start "IRC" cmd /k "uv run python irc.py --replace"
 start "HUB" cmd /k "uv run python hub.py --replace"
 start "SSTP" cmd /k "uv run python sstp.py --replace"
-start "VOICEVOX" cmd /k "uv run python voicevox.py --replace"
+start "VOICE" cmd /k "uv run python voice.py --replace"
 exit /b

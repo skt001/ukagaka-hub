@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Put self-announcing VOICEVOX sample texts in the voicevox.py text queue.
+"""Put self-announcing VOICEVOX sample texts in the voice.py text queue.
 
 The engine's /speakers endpoint supplies character names, styles and IDs.
 By default, one text per character uses its ノーマル style (or its first
@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from voicevox import ENGINE_TIMEOUT, segment_name
+from voice import ENGINE_TIMEOUT, segment_name
 
 
 def get_speakers(engine: str) -> list[dict]:
@@ -55,9 +55,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Write self-announcing sample texts to the VOICEVOX queue.")
     parser.add_argument("--out", dest="out_dir",
-                        default=ROOT / "services" / "voicevox" / "txt",
+                        default=ROOT / "services" / "voice" / "txt",
                         help="text queue folder to write into "
-                             "(default services/voicevox/txt)")
+                             "(default services/voice/txt)")
     parser.add_argument("--engine", default="http://localhost:50021",
                         help="VOICEVOX ENGINE base URL "
                              "(default http://localhost:50021)")
@@ -99,7 +99,7 @@ def main() -> int:
         for name in names:
             stem = Path(name).stem
             candidates = [out_dir / name]
-            if out_dir.resolve() == (ROOT / "services" / "voicevox" / "txt").resolve():
+            if out_dir.resolve() == (ROOT / "services" / "voice" / "txt").resolve():
                 base = out_dir.parent
                 candidates.extend(
                     base / directory / filename

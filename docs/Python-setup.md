@@ -63,7 +63,7 @@ WSLまたはWindowsで、アプリのリポジトリ直下に移動して実行�
 uv run hub.py
 ```
 
-他の担当も同じように `uv run irc.py`、`uv run sstp.py`、`uv run voicevox.py` で起動します。それぞれ別のターミナルで実行し、設定は[トップのREADME](../README.md)に従ってください。
+他の担当も同じように `uv run irc.py`、`uv run sstp.py`、`uv run voice.py` で起動します。それぞれ別のターミナルで実行し、設定は[トップのREADME](../README.md)に従ってください。
 
 4本の担当スクリプトには `requires-python = ">=3.11"` が書かれています。`uv run hub.py` のようにスクリプトを直接指定すると、uvはこの条件を読み、利用できる適合Pythonを選びます。適合するPythonがなければ、通常はインターネットから取得します。使用するPythonは必ずしも最新版ではなく、既存のスクリプト用環境が再利用される場合もあります。
 

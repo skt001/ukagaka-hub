@@ -47,7 +47,7 @@ class HelperTests(unittest.TestCase):
                 uv.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(sys.executable)}\n",
                               encoding="utf-8")
                 uv.chmod(0o755)
-                for name in ("irc", "hub", "sstp", "voicevox"):
+                for name in ("irc", "hub", "sstp", "voice"):
                     (root / f"{name}.py").write_text(
                         "from pathlib import Path\n"
                         "import sys, time\n"
@@ -72,7 +72,7 @@ class HelperTests(unittest.TestCase):
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline and process.poll() is None:
                         if all((root / f"{name}.started").exists()
-                               for name in ("irc", "hub", "sstp", "voicevox")):
+                               for name in ("irc", "hub", "sstp", "voice")):
                             break
                         time.sleep(0.02)
                     else:
@@ -85,7 +85,7 @@ class HelperTests(unittest.TestCase):
                     self.assertEqual(process.returncode, 7 if failure else 130,
                                      (stdout + stderr).decode(errors="replace"))
                     self.assertTrue(all((root / f"{name}.stopped").exists()
-                                        for name in ("irc", "hub", "sstp", "voicevox")))
+                                        for name in ("irc", "hub", "sstp", "voice")))
                 finally:
                     if process.poll() is None:
                         process.terminate()
@@ -97,9 +97,9 @@ class HelperTests(unittest.TestCase):
             (root / "helper").mkdir()
             script = root / "helper" / "delete-voice.py"
             shutil.copy2(ROOT / "helper" / "delete-voice.py", script)
-            shutil.copy2(ROOT / "voicevox.py", root / "voicevox.py")
+            shutil.copy2(ROOT / "voice.py", root / "voice.py")
             shutil.copytree(ROOT / "common", root / "common")
-            done = root / "services" / "voicevox" / "done"
+            done = root / "services" / "voice" / "done"
             queue = done.parent / "wav"
             mp3 = done.parent / "mp3"
             done.mkdir(parents=True)
@@ -146,7 +146,7 @@ class HelperTests(unittest.TestCase):
 
     def test_delete_voice_preserves_changed_and_new_files(self):
         with tempfile.TemporaryDirectory() as directory:
-            done = Path(directory) / "services" / "voicevox" / "done"
+            done = Path(directory) / "services" / "voice" / "done"
             done.mkdir(parents=True)
             mp3 = done.parent / "mp3"
             mp3.mkdir()
@@ -172,8 +172,8 @@ class HelperTests(unittest.TestCase):
 
     def test_delete_voice_creates_missing_directories(self):
         with tempfile.TemporaryDirectory() as directory, \
-             patch.object(delete_voice, "DONE_DIR", Path(directory) / "voicevox" / "done"), \
-             patch.object(delete_voice, "MP3_DIR", Path(directory) / "voicevox" / "mp3"), \
+             patch.object(delete_voice, "DONE_DIR", Path(directory) / "voice" / "done"), \
+             patch.object(delete_voice, "MP3_DIR", Path(directory) / "voice" / "mp3"), \
              patch.object(sys, "argv", ["delete-voice.py"]), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(delete_voice.main(), 0)
@@ -262,7 +262,7 @@ class HelperTests(unittest.TestCase):
                 f'@echo off\r\n"{sys.executable}" %*\r\n', encoding="utf-8"
             )
             (root / "helper" / "start-engine.py").write_text("", encoding="utf-8")
-            for service in ("irc", "hub", "sstp", "voicevox"):
+            for service in ("irc", "hub", "sstp", "voice"):
                 (root / f"{service}.py").write_text(
                     f"from pathlib import Path\nPath('{service}.started').touch()\n",
                     encoding="utf-8",
@@ -276,10 +276,10 @@ class HelperTests(unittest.TestCase):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if all((root / f"{service}.started").exists()
-                       for service in ("irc", "hub", "sstp", "voicevox")):
+                       for service in ("irc", "hub", "sstp", "voice")):
                     break
                 time.sleep(0.05)
-            for service in ("irc", "hub", "sstp", "voicevox"):
+            for service in ("irc", "hub", "sstp", "voice"):
                 self.assertTrue((root / f"{service}.started").exists(), service)
 
     def test_voice_sample_queues_texts_from_speakers(self):
@@ -312,7 +312,7 @@ class HelperTests(unittest.TestCase):
                          f"http://127.0.0.1:{server.server_address[1]}/",
                      ]), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(sample.main(), 0)
-                queue = root / "services" / "voicevox" / "txt"
+                queue = root / "services" / "voice" / "txt"
                 files = list(queue.iterdir())
                 self.assertEqual([path.name for path in files], ["001_話者_一_ノーマル_3.txt"])
                 self.assertEqual(files[0].read_text(encoding="utf-8"),
@@ -341,7 +341,7 @@ class HelperTests(unittest.TestCase):
                                  ("done", "001_話者_ノーマル_3_000002.wav")):
             with self.subTest(folder=folder), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                existing = root / "services" / "voicevox" / folder / filename
+                existing = root / "services" / "voice" / folder / filename
                 existing.parent.mkdir(parents=True)
                 existing.write_bytes(b"keep")
                 with patch.object(sample, "ROOT", root), \
@@ -352,7 +352,7 @@ class HelperTests(unittest.TestCase):
                 self.assertIn("already exists", errors.getvalue())
                 self.assertEqual(existing.read_bytes(), b"keep")
                 if folder != "txt":
-                    self.assertEqual(list((root / "services" / "voicevox" / "txt").iterdir()), [])
+                    self.assertEqual(list((root / "services" / "voice" / "txt").iterdir()), [])
 
     def test_voice_sample_rejects_more_than_999_entries(self):
         speakers = [{"name": "話者", "styles": [
@@ -366,7 +366,7 @@ class HelperTests(unittest.TestCase):
                  contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(sample.main(), 1)
             self.assertIn("999", errors.getvalue())
-            self.assertEqual(list((root / "services" / "voicevox" / "txt").iterdir()), [])
+            self.assertEqual(list((root / "services" / "voice" / "txt").iterdir()), [])
 
     def test_voice_sample_publish_collision_cleans_temporary_file(self):
         speakers = [{"name": "話者", "styles": [{"name": "普通", "id": 3}]}]
@@ -383,14 +383,14 @@ class HelperTests(unittest.TestCase):
                  patch.object(sys, "argv", ["voice-sample.py"]), \
                  contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(sample.main(), 1)
-            queue = root / "services" / "voicevox" / "txt"
+            queue = root / "services" / "voice" / "txt"
             self.assertEqual([path.name for path in queue.iterdir()], ["001_話者_普通_3.txt"])
             self.assertEqual((queue / "001_話者_普通_3.txt").read_text(encoding="utf-8"),
                              "existing")
             self.assertIn("already exists", errors.getvalue())
 
     def test_voice_sample_follows_normal_mp3_route(self):
-        import voicevox
+        import voice
 
         speakers = [{"name": "話者", "styles": [{"name": "普通", "id": 3}]}]
         audio = io.BytesIO()
@@ -406,7 +406,7 @@ class HelperTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            base = root / "services" / "voicevox"
+            base = root / "services" / "voice"
             for folder in ("wav", "mp3", "done"):
                 (base / folder).mkdir(parents=True)
             with patch.object(sample, "ROOT", root), \
@@ -414,13 +414,13 @@ class HelperTests(unittest.TestCase):
                  patch.object(sys, "argv", ["voice-sample.py"]), \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(sample.main(), 0)
-            with patch.object(voicevox, "synthesize", return_value=audio.getvalue()) as synthesize, \
-                 patch.object(voicevox, "play_one", return_value=0), \
-                 patch.object(voicevox.subprocess, "run", side_effect=encode):
-                self.assertTrue(voicevox.convert("engine", base / "txt", base / "wav",
+            with patch.object(voice, "synthesize", return_value=audio.getvalue()) as synthesize, \
+                 patch.object(voice, "play_one", return_value=0), \
+                 patch.object(voice.subprocess, "run", side_effect=encode):
+                self.assertTrue(voice.convert("engine", base / "txt", base / "wav",
                                                  base / "mp3", base / "done", "ffmpeg"))
                 self.assertEqual(synthesize.call_args.args[1], 3)
-                self.assertTrue(voicevox.play(base / "wav", base / "mp3", base / "done",
+                self.assertTrue(voice.play(base / "wav", base / "mp3", base / "done",
                                               "player", "ffmpeg"))
             self.assertEqual((base / "mp3" / "001_話者_普通_3.mp3").read_bytes(), b"encoded")
             self.assertTrue((base / "mp3" / "001_話者_普通_3.txt").exists())

@@ -13,9 +13,9 @@ async function request(url, options, result) {
 }
 
 byId("send").addEventListener("click", () => {
-  const key = {hub: "text", sstp: "script", voicevox: "text", irc: "line"}[service];
+  const key = {hub: "text", sstp: "script", voice: "text", irc: "line"}[service];
   const body = {[key]: byId("send-value").value};
-  if (service === "voicevox") body.scope = Number(byId("voice-scope").value);
+  if (service === "voice") body.scope = Number(byId("voice-scope").value);
   request(service === "irc" ? "/v1/command" : "/v1/send", {
     method: "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body)
@@ -29,7 +29,7 @@ if (service === "hub") {
   }, byId("event-result")));
 }
 
-if (service === "irc" || service === "sstp" || service === "voicevox") {
+if (service === "irc" || service === "sstp" || service === "voice") {
   byId("plain-send").addEventListener("click", () => {
     const name = String(Date.now()).padStart(16, "0") + "-" +
       Math.random().toString(16).slice(2, 8) + ".txt";
@@ -62,7 +62,7 @@ DELETE /files/api/ファイル名.txt  削除</pre>
 const examples = {
   hub: {file: "send.txt", body: {text: "こんにちは"}},
   sstp: {file: "send.txt", body: {script: "\\0こんにちは\\e"}},
-  voicevox: {file: "send.txt", body: {text: "こんにちは", scope: 0}}
+  voice: {file: "send.txt", body: {text: "こんにちは", scope: 0}}
 };
 if (examples[service]) {
   byId("file-name").value = examples[service].file;

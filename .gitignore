@@ -11,9 +11,9 @@ __pycache__/
 /services/irc/log/
 /services/sstp/api/
 /services/sstp/log/
-/services/voicevox/api/
-/services/voicevox/log/
-/services/voicevox/txt/
-/services/voicevox/wav/
-/services/voicevox/mp3/
-/services/voicevox/done/
+/services/voice/api/
+/services/voice/log/
+/services/voice/txt/
+/services/voice/wav/
+/services/voice/mp3/
+/services/voice/done/

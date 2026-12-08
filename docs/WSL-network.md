@@ -17,7 +17,7 @@ WSLの待ち受け先も確認してください。[sample.ukagaka](../sample.uk
 | HUB HTTP | `[hub] listen_host` / `listen_port` | TCP 8090 |
 | IRC HTTP | `[irc] listen_host` / `listen_port` | TCP 8091 |
 | SSTP HTTP | `[sstp] listen_host` / `listen_port` | TCP 8092 |
-| VOICEVOX HTTP | `[voicevox] listen_host` / `listen_port` | TCP 8093 |
+| VOICEVOX HTTP | `[voice] listen_host` / `listen_port` | TCP 8093 |
 | SSTP受信口 | `[sstp] client_host` / `client_port` | TCP 9801 |
 | IRCクライアント口 | `[irc] client_port` | TCP 16667 |
 
@@ -111,7 +111,7 @@ NATの場合、WSLのシェルでWindows側のIPの候補を確認します。
 ip route show | grep -i default | awk '{ print $3 }'
 ```
 
-たとえばWindows側IPが `172.30.96.1` なら、WSLの設定で `[sstp] target_host = "172.30.96.1"` や `[voicevox] engine = "http://172.30.96.1:50021"` と指定します。mirroredでは通常 `127.0.0.1` を使用できます。いずれも**Windows側のSSP・ENGINEがそのアドレスで受信可能で、ファイアウォールで許可されていること**が必要です。NATでWindows側が `127.0.0.1` のみで待ち受けている場合は、Windows側IP宛てに接続できません。待受を広げる範囲は、お使いの環境に合わせて決めてください。
+たとえばWindows側IPが `172.30.96.1` なら、WSLの設定で `[sstp] target_host = "172.30.96.1"` や `[voice] engine = "http://172.30.96.1:50021"` と指定します。mirroredでは通常 `127.0.0.1` を使用できます。いずれも**Windows側のSSP・ENGINEがそのアドレスで受信可能で、ファイアウォールで許可されていること**が必要です。NATでWindows側が `127.0.0.1` のみで待ち受けている場合は、Windows側IP宛てに接続できません。待受を広げる範囲は、お使いの環境に合わせて決めてください。
 
 ## 接続できないとき
 

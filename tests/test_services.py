@@ -71,7 +71,7 @@ class ServiceTests(unittest.TestCase):
             server.use_sstp = True
         elif module is sstp:
             server.use_target = True
-            server.use_voicevox = False
+            server.use_voice = False
         root = Path(self.directory.name) / module.__name__
         (root / "api").mkdir(parents=True)
         server.file_root = root
@@ -184,7 +184,7 @@ class ServiceTests(unittest.TestCase):
         server.target_host, server.target_port = ghost.server_address
         server.sender, server.charset, server.timeout = "test", "UTF-8", 2
         server.input_timeout = 2
-        server.use_voicevox = False
+        server.use_voice = False
         self.queues(server, sstp)
         input_server, thread = sstp.start_sstp_input(server, "127.0.0.1", 0)
         self.addCleanup(thread.join)
@@ -213,7 +213,7 @@ class ServiceTests(unittest.TestCase):
         (root / "api").mkdir(parents=True)
         server = SimpleNamespace(
             file_root=root, file_lock=threading.Lock(), input_timeout=2,
-            use_target=True, use_voicevox=False,
+            use_target=True, use_voice=False,
         )
         input_server, thread = sstp.start_sstp_input(server, "127.0.0.1", 0)
         self.addCleanup(thread.join)
@@ -472,7 +472,7 @@ class ServiceTests(unittest.TestCase):
         root = Path(self.directory.name) / "sstp-disabled"
         (root / "api").mkdir(parents=True)
         server.file_root, server.file_lock = root, threading.Lock()
-        server.use_target, server.use_voicevox, server.input_timeout = False, False, 2
+        server.use_target, server.use_voice, server.input_timeout = False, False, 2
         queue = root / "api" / "send.txt"
         queue.write_text('{"script":"\\\\0hello\\\\e"}\n', encoding="utf-8")
         stop, thread = sstp.start_queues(server)
@@ -596,7 +596,9 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 400)
             error.exception.close()
             with urlopen(base.replace("/files/log/", "/log.html"), timeout=3) as response:
-                self.assertIn(b"log-fetch", response.read())
+                body = response.read()
+                self.assertIn(b"log-fetch", body)
+                self.assertIn("<title>SSTP ログ - 伺かHUB</title>".encode(), body)
 
     def test_file_apis_are_confined_and_preserve_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -761,7 +763,7 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
         sstp_server.sender = "test"
         sstp_server.charset = "UTF-8"
         sstp_server.timeout = 2
-        sstp_server.use_target, sstp_server.use_voicevox = True, False
+        sstp_server.use_target, sstp_server.use_voice = True, False
         sstp_server.file_root = Path(directory.name) / "sstp"
         (sstp_server.file_root / "api").mkdir(parents=True)
         sstp_server.file_lock = threading.Lock()

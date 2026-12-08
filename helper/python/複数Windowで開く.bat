@@ -28,5 +28,5 @@ if errorlevel 1 (
 start "IRC" cmd /k ""%PYTHON%" irc.py --replace"
 start "HUB" cmd /k ""%PYTHON%" hub.py --replace"
 start "SSTP" cmd /k ""%PYTHON%" sstp.py --replace"
-start "VOICEVOX" cmd /k ""%PYTHON%" voicevox.py --replace"
+start "VOICE" cmd /k ""%PYTHON%" voice.py --replace"
 exit /b

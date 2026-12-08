@@ -15,7 +15,7 @@ if errorlevel 1 (
 start "ukagaka-hub IRC"     /B uv run python irc.py --replace
 start "ukagaka-hub HUB"     /B uv run python hub.py --replace
 start "ukagaka-hub SSTP"    /B uv run python sstp.py --replace
-start "ukagaka-hub VOICEVOX" /B uv run python voicevox.py --replace
+start "ukagaka-hub VOICE" /B uv run python voice.py --replace
 
 echo Services started. Closing this window may stop them; see helper\README.md.
 cmd /k

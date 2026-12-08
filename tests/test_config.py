@@ -22,7 +22,7 @@ def load(name):
 hub = load("hub")
 irc = load("irc")
 sstp = load("sstp")
-voicevox = load("voicevox")
+voice = load("voice")
 
 
 class ConfigTests(unittest.TestCase):
@@ -50,6 +50,11 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(
             (sstp_args.client_host, sstp_args.client_port, sstp_args.target_port),
             ("0.0.0.0", 9801, 9821),
+        )
+        voice_args = voice.parse_args([])
+        self.assertEqual(
+            (voice_args.keep_voice_file, voice_args.convert_to_mp3),
+            (False, False),
         )
 
     def test_shared_config_and_cli_precedence(self):
@@ -128,18 +133,18 @@ timeout = 4.5
     def test_delivery_flags_use_config_and_cli_precedence(self):
         self.path.write_text(
             "[irc]\nuse_hub = false\n[hub]\nuse_sstp = false\n"
-            "[sstp]\nuse_target = false\nuse_voicevox = true\n",
+            "[sstp]\nuse_target = false\nuse_voice = true\n",
             encoding="utf-8",
         )
         self.assertFalse(irc.parse_args([]).use_hub)
         self.assertTrue(irc.parse_args(["--use-hub"]).use_hub)
         self.assertFalse(hub.parse_args([]).use_sstp)
         self.assertTrue(hub.parse_args(["--use-sstp"]).use_sstp)
-        args = sstp.parse_args(["--use-target", "--no-use-voicevox"])
+        args = sstp.parse_args(["--use-target", "--no-use-voice"])
         self.assertTrue(args.use_target)
-        self.assertFalse(args.use_voicevox)
+        self.assertFalse(args.use_voice)
         self.assertFalse(sstp.parse_args([]).use_target)
-        self.assertTrue(sstp.parse_args([]).use_voicevox)
+        self.assertTrue(sstp.parse_args([]).use_voice)
 
         self.path.write_text('[irc]\nuse_hub = "false"\n', encoding="utf-8")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -162,7 +167,7 @@ timeout = 4.5
         )
 
     def test_invalid_or_explicitly_missing_config_fails(self):
-        for module in (hub, irc, sstp, voicevox):
+        for module in (hub, irc, sstp, voice):
             with self.subTest(module=module.__name__), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     module.parse_args(["--config", "missing.ukagaka"])
@@ -180,8 +185,8 @@ timeout = 4.5
         cases = (
             (hub, '[hub]\nsstp_url = "http:///"\n'),
             (irc, '[irc]\nhub_url = "https://"\n'),
-            (sstp, '[sstp]\nvoicevox_url = "voicevox.local"\n'),
-            (voicevox, '[voicevox]\nengine = "http:///"\n'),
+            (sstp, '[sstp]\nvoice_url = "voice.local"\n'),
+            (voice, '[voice]\nengine = "http:///"\n'),
         )
         for module, config in cases:
             self.path.write_text(config, encoding="utf-8")
@@ -189,7 +194,7 @@ timeout = 4.5
                 with self.assertRaises(SystemExit):
                     module.parse_args([])
         self.path.write_text("[typo]\nlisten_port = 9999\n", encoding="utf-8")
-        for module in (hub, irc, sstp, voicevox):
+        for module in (hub, irc, sstp, voice):
             with self.subTest(module=module.__name__, section="typo"), \
                     contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):

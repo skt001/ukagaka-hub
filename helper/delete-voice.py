@@ -10,10 +10,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from voicevox import manifest_path, segment_name
+from voice import manifest_path, segment_name
 
-DONE_DIR = ROOT / "services" / "voicevox" / "done"
-MP3_DIR = ROOT / "services" / "voicevox" / "mp3"
+DONE_DIR = ROOT / "services" / "voice" / "done"
+MP3_DIR = ROOT / "services" / "voice" / "mp3"
 
 
 def pending(path):

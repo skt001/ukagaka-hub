@@ -38,7 +38,7 @@ timeout = 10
 [sstp]
 # Send scripts to the SSTP target and/or text to the VOICEVOX service.
 use_target = true
-use_voicevox = true
+use_voice = true
 listen_host = "0.0.0.0"
 listen_port = 8092
 target_host = "127.0.0.1"
@@ -47,12 +47,12 @@ target_port = 9821
 client_host = "0.0.0.0"
 client_port = 9801
 client_timeout = 5
-voicevox_url = "http://127.0.0.1:8093"
+voice_url = "http://127.0.0.1:8093"
 sender = "UkagakaHub"
 charset = "UTF-8"
 timeout = 5
 
-[voicevox]
+[voice]
 listen_host = "0.0.0.0"
 listen_port = 8093
 engine = "http://127.0.0.1:50021"
@@ -60,6 +60,8 @@ player = "auto"
 main = 108
 sub = 3
 interval = 1.0
+keep_voice_file = false
+convert_to_mp3 = false
 
 [log]
 # Console level per log: none, error, warn, info, debug, all (log files always record everything)

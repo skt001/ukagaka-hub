@@ -25,7 +25,7 @@ LEVELS = {
 }
 # Console thresholds per log channel; the files always record everything.
 DEFAULT_CONSOLE = {"server": "warn", "client": "warn", "system": "info"}
-CONFIG_SECTIONS = {"irc", "hub", "sstp", "voicevox", "log"}
+CONFIG_SECTIONS = {"irc", "hub", "sstp", "voice", "log"}
 LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 LOG_HEADER = re.compile(rb"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (DEBUG|INFO|WARNING|ERROR|CRITICAL) ")
 # Pages and assets shared by every service (served from the script directory).
@@ -334,6 +334,8 @@ class WebFiles:
         except OSError as error:
             self.reply(500, {"error": str(error)})
             return
+        if path == "/log.html":
+            data = data.replace(b"{{SERVICE}}", self.service.upper().encode())
         content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         self.send_data(200, data, content_type)
 

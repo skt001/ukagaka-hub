@@ -174,7 +174,7 @@ class InputHandler(socketserver.BaseRequestHandler):
                 if len(data) > MAX_BODY:
                     raise ValueError("SSTP request exceeds limit")
             script = parse_sstp_request(bytes(data[:data.index(b"\r\n\r\n") + 4]))
-            if not (self.server.service_server.use_target or self.server.service_server.use_voicevox):
+            if not (self.server.service_server.use_target or self.server.service_server.use_voice):
                 SERVER.warning("SSTP input rejected: all delivery targets disabled")
                 self.reply(503, "Service Unavailable")
                 return
@@ -207,8 +207,8 @@ def start_sstp_input(server, host, port):
 
 def process_send(server, body):
     validate_body(body)
-    if server.use_voicevox:
-        targets = [("VOICEVOX", server.voice_requests)]
+    if server.use_voice:
+        targets = [("VOICE", server.voice_requests)]
         if server.use_target:
             targets.insert(0, ("SSTP", server.sstp_requests))
         for name, requests in targets:
@@ -232,9 +232,9 @@ def deliver_sstp(server, script):
 
 
 def start_queues(server):
-    if not server.use_target and not server.use_voicevox:
+    if not server.use_target and not server.use_voice:
         return start_worker(server, {}, LOG)
-    if not server.use_voicevox:
+    if not server.use_voice:
         return start_worker(server, {"send.txt": lambda body: process_send(server, body)}, LOG)
     if server.use_target:
         server.sstp_requests = queue.Queue(maxsize=256)
@@ -244,10 +244,10 @@ def start_queues(server):
     def deliver_voice(script):
         for scope, text in segments(script):
             body = json.dumps({"text": text, "scope": scope}, ensure_ascii=False).encode("utf-8")
-            request = Request(server.voicevox_url + "/v1/send", data=body,
+            request = Request(server.voice_url + "/v1/send", data=body,
                               headers={"Content-Type": "application/json"})
             try:
-                with peer("VOICEVOX", urlsplit(server.voicevox_url).netloc,
+                with peer("VOICE", urlsplit(server.voice_url).netloc,
                           "request failed; message not retried"):
                     with urlopen(request, timeout=server.timeout) as response:
                         response.read(MAX_BODY)
@@ -267,7 +267,7 @@ def start_queues(server):
             finally:
                 requests.task_done()
 
-    destinations = [("VOICEVOX", server.voice_requests, deliver_voice)]
+    destinations = [("VOICE", server.voice_requests, deliver_voice)]
     if server.use_target:
         destinations.insert(0, ("SSTP", server.sstp_requests, lambda script: deliver_sstp(server, script)))
     threads = [
@@ -322,7 +322,7 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
         if self.path != "/v1/send":
             self.reply(404, {"error": "not found"})
             return
-        if not (self.server.use_target or self.server.use_voicevox):
+        if not (self.server.use_target or self.server.use_voice):
             self.reply(503, {"error": "all delivery targets disabled"})
             return
         try:
@@ -357,8 +357,8 @@ def parse_args(argv=None):
     parser.add_argument("--charset")
     parser.add_argument("--timeout", type=float)
     parser.add_argument("--use-target", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--use-voicevox", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--voicevox-url")
+    parser.add_argument("--use-voice", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--voice-url")
     add_log_argument(parser)
     args = parser.parse_args(argv)
     defaults = {
@@ -366,7 +366,7 @@ def parse_args(argv=None):
         "target_host": "127.0.0.1", "target_port": 9821,
         "client_host": "0.0.0.0", "client_port": 9801, "client_timeout": 5,
         "sender": "UkagakaHub", "charset": "UTF-8", "timeout": 5,
-        "use_target": True, "use_voicevox": True, "voicevox_url": "http://127.0.0.1:8093",
+        "use_target": True, "use_voice": True, "voice_url": "http://127.0.0.1:8093",
     }
     path = Path(args.config if args.config is not None else ".ukagaka")
     config = load_config(parser, path, args.config is not None)
@@ -383,9 +383,9 @@ def parse_args(argv=None):
     )):
         parser.error("hosts, sender and charset must be non-empty")
     try:
-        validate_http_url(args.voicevox_url)
+        validate_http_url(args.voice_url)
     except ValueError as error:
-        parser.error(f"voicevox-url {error}")
+        parser.error(f"voice-url {error}")
     try:
         codecs.lookup(args.charset)
     except LookupError:
@@ -413,20 +413,20 @@ def run(args, instance):
     server.charset = args.charset
     server.timeout = args.timeout
     server.use_target = args.use_target
-    server.use_voicevox = args.use_voicevox
-    server.voicevox_url = args.voicevox_url.rstrip("/")
+    server.use_voice = args.use_voice
+    server.voice_url = args.voice_url.rstrip("/")
     input_server, input_thread = start_sstp_input(
         server, args.client_host, args.client_port
     )
     stop, worker = start_queues(server)
     text_stop = text_worker = None
-    if server.use_target or server.use_voicevox:
+    if server.use_target or server.use_voice:
         text_stop, text_worker = start_text_worker(
             server, lambda file, stop: process_text(server, file, stop), LOG
         )
-    LOG.info("SSTP target %s; VOICEVOX forwarding %s",
+    LOG.info("SSTP target %s; VOICE forwarding %s",
              "enabled" if args.use_target else "disabled",
-             "enabled" if args.use_voicevox else "disabled")
+             "enabled" if args.use_voice else "disabled")
     LOG.info("SSTP API listening on %s:%d", *server.server_address)
     log_web_ui(LOG, server)
     LOG.info("SSTP input listening on %s:%d", *input_server.server_address)

@@ -21,7 +21,7 @@ else
 fi
 
 echo "Using Python: $python"
-echo "Starting IRC, HUB, SSTP and VOICEVOX. Press Ctrl+C to stop."
+echo "Starting IRC, HUB, SSTP and VOICE. Press Ctrl+C to stop."
 
 pids=()
 cleanup() {
@@ -37,7 +37,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for service in irc hub sstp voicevox; do
+for service in irc hub sstp voice; do
     "$python" -u -c '
 import os
 import runpy
