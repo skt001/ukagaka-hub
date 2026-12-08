@@ -595,7 +595,7 @@ def parse_args(argv=None):
     parser.add_argument("--interval", type=float)
     add_log_argument(parser)
     args = parser.parse_args(argv)
-    defaults = {"listen_host": "127.0.0.1", "listen_port": 8093,
+    defaults = {"listen_host": "0.0.0.0", "listen_port": 8093,
                 "engine": "http://127.0.0.1:50021", "player": "auto",
                 "main": 108, "sub": 3, "interval": 1.0}
     path = Path(args.config if args.config is not None else ".ukagaka")

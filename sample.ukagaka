@@ -1,7 +1,9 @@
 # TOML: omit any setting to use its built-in default.
-# listen_host stays on this machine (127.0.0.1). Set it to "0.0.0.0" only
-# when another device must reach a service: the HTTP APIs have no
-# authentication, so restrict access separately in that case.
+# The listen settings are open (0.0.0.0) so the services can be reached
+# from other devices on the home network. See the README section
+# 「想定している環境とお願い」 for the assumed environment. To keep a
+# service on this machine only, set its listen_host (or client_host for
+# the SSTP input) to "127.0.0.1".
 [irc]
 # Forward IRC events to the HUB service.
 use_hub = true
@@ -15,7 +17,7 @@ realname = "Ukagaka HUB"
 channel = ["#ukagaka-hub"]
 # password_env = "IRC_PASSWORD"
 client_port = 16667
-listen_host = "127.0.0.1"
+listen_host = "0.0.0.0"
 listen_port = 8091
 hub_url = "http://127.0.0.1:8090"
 hub_timeout = 15
@@ -27,7 +29,7 @@ interval = 2
 use_sstp = true
 # Include incoming private IRC messages.
 forward_private = true
-listen_host = "127.0.0.1"
+listen_host = "0.0.0.0"
 listen_port = 8090
 sstp_url = "http://127.0.0.1:8092"
 timeout = 10
@@ -36,7 +38,7 @@ timeout = 10
 # Send scripts to the SSTP target and/or text to the VOICEVOX service.
 use_target = true
 use_voicevox = true
-listen_host = "127.0.0.1"
+listen_host = "0.0.0.0"
 listen_port = 8092
 target_host = "127.0.0.1"
 target_port = 9821
@@ -50,7 +52,7 @@ charset = "UTF-8"
 timeout = 5
 
 [voicevox]
-listen_host = "127.0.0.1"
+listen_host = "0.0.0.0"
 listen_port = 8093
 engine = "http://127.0.0.1:50021"
 player = "auto"

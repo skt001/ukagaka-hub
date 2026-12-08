@@ -135,7 +135,7 @@ def parse_args(argv=None):
     add_log_argument(parser)
     args = parser.parse_args(argv)
     defaults = {
-        "listen_host": "127.0.0.1", "listen_port": 8090,
+        "listen_host": "0.0.0.0", "listen_port": 8090,
         "use_sstp": True, "sstp_url": "http://127.0.0.1:8092", "timeout": 10,
         "forward_private": True,
     }

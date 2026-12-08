@@ -43,7 +43,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(args.connect_timeout, 15)
         self.assertEqual(irc.parse_args(["--interval", "0.5"]).interval, 0.5)
         self.assertEqual((args.server, args.port, args.tls), ("dh.ircnet.ne.jp", 6697, True))
-        self.assertEqual((args.listen_host, args.listen_port), ("127.0.0.1", 8091))
+        self.assertEqual((args.listen_host, args.listen_port), ("0.0.0.0", 8091))
         self.assertEqual(hub.parse_args([]).listen_port, 8090)
         sstp_args = sstp.parse_args([])
         self.assertEqual(

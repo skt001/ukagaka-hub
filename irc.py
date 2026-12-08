@@ -649,7 +649,7 @@ def parse_args(argv=None):
         "use_hub": True, "hub_url": "http://127.0.0.1:8090", "hub_timeout": 15,
         "connect_timeout": 15,
         "interval": 2.0,
-        "listen_host": "127.0.0.1", "listen_port": 8091,
+        "listen_host": "0.0.0.0", "listen_port": 8091,
     }
     path = Path(args.config if args.config is not None else ".ukagaka")
     config = load_config(parser, path, args.config is not None)

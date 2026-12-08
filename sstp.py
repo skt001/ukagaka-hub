@@ -362,7 +362,7 @@ def parse_args(argv=None):
     add_log_argument(parser)
     args = parser.parse_args(argv)
     defaults = {
-        "listen_host": "127.0.0.1", "listen_port": 8092,
+        "listen_host": "0.0.0.0", "listen_port": 8092,
         "target_host": "127.0.0.1", "target_port": 9821,
         "client_host": "0.0.0.0", "client_port": 9801, "client_timeout": 5,
         "sender": "UkagakaHub", "charset": "UTF-8", "timeout": 5,
