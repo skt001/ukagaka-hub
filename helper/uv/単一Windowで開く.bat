@@ -18,5 +18,4 @@ start "ukagaka-hub SSTP"    /B uv run python sstp.py --replace
 start "ukagaka-hub VOICEVOX" /B uv run python voicevox.py --replace
 
 echo Services started. Closing this window may stop them; see helper\README.md.
-pause
-exit /b
+cmd /k
