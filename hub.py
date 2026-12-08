@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from common.instance import service_instance
-from common.web_api import add_log_argument, configure_server, enqueue, escape_text, load_config, log_web_ui, peer, report, resolve_log, setup_logging, start_worker, validate_http_url, WebFiles
+from common.web_api import add_log_argument, apply_section, configure_server, enqueue, escape_text, load_config, log_web_ui, peer, report, resolve_log, setup_logging, start_worker, validate_http_url, WebFiles
 
 LOG = logging.getLogger("hub.system")
 MAX_BODY = 65536
@@ -81,14 +81,6 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
     server_version = "UkagakaHub/1"
     service = "hub"
 
-    def reply(self, status, body):
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
     def do_GET(self):
         if self.path == "/health":
             self.reply(200, {"service": "hub", "status": "running"})
@@ -126,12 +118,6 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
             return
         self.reply(202, {"status": "queued"})
 
-    def do_PUT(self):
-        self.write_file("replace")
-
-    def do_DELETE(self):
-        self.write_file("delete")
-
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -155,18 +141,7 @@ def parse_args(argv=None):
     }
     path = Path(args.config if args.config is not None else ".ukagaka")
     config = load_config(parser, path, args.config is not None)
-    section = config.get("hub", {})
-    if not isinstance(section, dict):
-        parser.error("[hub] must be a table")
-    for key, value in section.items():
-        if key not in defaults:
-            parser.error(f"unknown [hub] setting: {key}")
-        expected = type(defaults[key])
-        if not (type(value) is expected or key == "timeout" and type(value) is float):
-            parser.error(f"invalid type for [hub].{key}")
-    for key, default in defaults.items():
-        if getattr(args, key) is None:
-            setattr(args, key, section.get(key, default))
+    apply_section(parser, args, config, "hub", defaults, numeric={"timeout"})
     try:
         validate_http_url(args.sstp_url)
     except ValueError as error:

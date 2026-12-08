@@ -34,11 +34,11 @@ class ConfigTests(unittest.TestCase):
         self.addCleanup(os.chdir, previous)
         self.path = Path(".ukagaka")
 
-    def test_unconfigured_irc_generates_one_identity(self):
+    def test_unconfigured_irc_uses_guided_defaults(self):
         args = irc.parse_args([])
         self.assertRegex(args.nick, r"^[a-z]{6}$")
-        self.assertEqual(args.username, args.nick)
-        self.assertEqual(args.channel, ["#" + args.nick])
+        self.assertEqual(args.username, "Ukagaka_HUB")
+        self.assertEqual(args.channel, ["#ukagaka-hub"])
         self.assertEqual(args.interval, 2)
         self.assertEqual(args.connect_timeout, 15)
         self.assertEqual(irc.parse_args(["--interval", "0.5"]).interval, 0.5)
@@ -48,7 +48,7 @@ class ConfigTests(unittest.TestCase):
         sstp_args = sstp.parse_args([])
         self.assertEqual(
             (sstp_args.client_host, sstp_args.client_port, sstp_args.target_port),
-            ("127.0.0.1", 9801, 9821),
+            ("0.0.0.0", 9801, 9821),
         )
 
     def test_shared_config_and_cli_precedence(self):
@@ -116,12 +116,12 @@ timeout = 4.5
              "sender", "shift_jis", 4.5),
         )
 
-    def test_partial_identity_uses_one_generated_value_for_missing_fields(self):
+    def test_configured_nick_keeps_default_username_and_channel(self):
         self.path.write_text('[irc]\nnick = "fixed"\n', encoding="utf-8")
         args = irc.parse_args([])
         self.assertEqual(args.nick, "fixed")
-        self.assertRegex(args.username, r"^[a-z]{6}$")
-        self.assertEqual(args.channel, ["#" + args.username])
+        self.assertEqual(args.username, "Ukagaka_HUB")
+        self.assertEqual(args.channel, ["#ukagaka-hub"])
 
     def test_delivery_flags_use_config_and_cli_precedence(self):
         self.path.write_text(
@@ -146,7 +146,7 @@ timeout = 4.5
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             irc.parse_args([])
 
-    def test_unconfigured_start_logs_generated_connection_settings(self):
+    def test_unconfigured_start_logs_connection_settings(self):
         with patch.object(sys, "argv", ["irc.py"]), \
              patch.object(irc.IRC, "run", new=lambda self: None), \
              patch.object(irc.asyncio, "run", side_effect=lambda coroutine: coroutine.close()), \
@@ -156,7 +156,7 @@ timeout = 4.5
             irc.main()
         self.assertRegex(
             logs.output[0],
-            r"server=dh\.ircnet\.ne\.jp port=6697 TLS=True nick=([a-z]{6}) username=\1 channels=#\1",
+            r"server=dh\.ircnet\.ne\.jp port=6697 TLS=True nick=([a-z]{6}) username=Ukagaka_HUB channels=#ukagaka-hub",
         )
 
     def test_invalid_or_explicitly_missing_config_fails(self):

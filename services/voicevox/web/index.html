@@ -12,10 +12,10 @@
   <main>
     <section>
       <h2>平文を読み上げる</h2>
-      <p><code>api/text.txt</code> に平文を書き、話者0で受付します。</p>
+      <p><code>api/text.d/</code> に平文のファイルを置き、話者0で受付します。ファイル名の順に処理し、終わったファイルから削除します。</p>
       <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
-      <button id="plain-send">平文ファイルを作成・上書き</button><pre id="plain-result" aria-live="polite"></pre>
-      <p>処理中の上書きは避け、前のファイルが消えるまで次を書かないでください。</p>
+      <button id="plain-send">平文ファイルを投入</button><pre id="plain-result" aria-live="polite"></pre>
+      <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
     </section>
     <section>
       <h2>テキストを読み上げる</h2>

@@ -12,10 +12,10 @@
   <main>
     <section>
       <h2>平文を送る</h2>
-      <p><code>api/text.txt</code> に平文を書きます。全体をエスケープし、改行を <code>\n</code> に変換して <code>\0</code> と <code>\e</code> で囲み、<code>api/send.txt</code> に追加します。</p>
+      <p><code>api/text.d/</code> に平文のファイルを置きます。ファイル名の順に処理し、終わったファイルから削除します。全体をエスケープし、改行を <code>\n</code> に変換して <code>\0</code> と <code>\e</code> で囲み、<code>api/send.txt</code> に追加します。</p>
       <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
-      <button id="plain-send">平文ファイルを作成・上書き</button><pre id="plain-result" aria-live="polite"></pre>
-      <p>処理中に上書きすると内容が失われたり重複したりする場合があります。前のファイルが消えるまで次を書かないでください。</p>
+      <button id="plain-send">平文ファイルを投入</button><pre id="plain-result" aria-live="polite"></pre>
+      <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
     </section>
     <section>
       <h2>さくらスクリプトを送る</h2>

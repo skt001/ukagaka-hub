@@ -6,6 +6,7 @@ import mimetypes
 import os
 import re
 import threading
+import time
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path
@@ -38,6 +39,7 @@ def prepare(service):
     root = ROOT / "services" / service
     for name in ("api", "log"):
         (root / name).mkdir(parents=True, exist_ok=True)
+    (root / "api" / "text.d").mkdir(parents=True, exist_ok=True)
     return root
 
 
@@ -84,6 +86,29 @@ def load_config(parser, path, explicit=False):
     if unknown:
         parser.error(f"unknown configuration section: {sorted(unknown)[0]}")
     return config
+
+
+def apply_section(parser, args, config, name, defaults, numeric=(), types=None):
+    """Validate the [name] table against defaults, then fill args: CLI, config, default.
+
+    A config value must have the same type as its default; keys in numeric
+    also accept the other numeric type (an int default accepts a float and
+    the reverse). types overrides the expected type for keys whose default
+    carries no type, such as None.
+    """
+    section = config.get(name, {})
+    if not isinstance(section, dict):
+        parser.error(f"[{name}] must be a table")
+    for key, value in section.items():
+        if key not in defaults:
+            parser.error(f"unknown [{name}] setting: {key}")
+        expected = (types or {}).get(key, type(defaults[key]))
+        if not (type(value) is expected or key in numeric and type(value) in (int, float)):
+            parser.error(f"invalid type for [{name}].{key}")
+    for key, default in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, section.get(key, default))
+    return section
 
 
 def validate_http_url(value, allow_empty=False):
@@ -217,6 +242,16 @@ class WebFiles:
             raise ValueError("path outside directory")
         return path
 
+    def reply(self, status, body):
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_data(status, data, "application/json; charset=utf-8")
+
+    def do_PUT(self):
+        self.write_file("replace")
+
+    def do_DELETE(self):
+        self.write_file("delete")
+
     def send_data(self, status, data, content_type):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -345,6 +380,11 @@ def configure_server(server, service):
 
 def log_web_ui(logger, server):
     host, port = server.server_address
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        logger.warning(
+            "Listening on %s: the HTTP APIs have no authentication; restrict access separately",
+            host,
+        )
     if host in ("0.0.0.0", "127.0.0.1"):
         host = "localhost"
     logger.info("Web UI: http://%s:%d/", host, port)
@@ -369,48 +409,76 @@ def log_file_read(logger, name):
 
 
 def start_text_worker(server, process, logger):
+    """Process plain-text input files from the api/text.d spool, in name order.
+
+    Each .txt file in the spool is one input: it is processed once and then
+    deleted. A file whose processing fails or that changes while being
+    processed is retained and skipped until its content changes. A legacy
+    api/text.txt is moved into the spool as soon as it appears, so writing
+    there keeps working as a drop box.
+    """
     stop = threading.Event()
 
     def signature(stat):
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
     def run():
-        blocked = None
+        blocked = {}
+        spool = queue_path(server, "text.d")
+        try:
+            spool.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            report(logger, error, "Could not create the text spool directory; worker stopped")
+            return
         while not stop.wait(0.25):
             try:
-                path = queue_path(server, "text.txt")
+                legacy = queue_path(server, "text.txt")
                 with server.file_lock:
+                    if legacy.exists():
+                        target = spool / f"{time.time_ns():020d}.txt"
+                        while target.exists():
+                            target = spool / f"{time.time_ns():020d}.txt"
+                        legacy.rename(target)
+                for path in sorted(spool.glob("*.txt")):
+                    if stop.is_set():
+                        break
+                    name = f"text.d/{path.name}"
                     try:
-                        file = path.open("r", encoding="utf-8", newline=None)
-                    except FileNotFoundError:
-                        continue
-                with file:
-                    before = os.fstat(file.fileno())
-                    if signature(before) == blocked:
-                        continue
-                    log_file_read(logger, "text.txt")
-                    completed = process(file, stop)
-                    after = os.fstat(file.fileno())
-                if not completed:
-                    logger.warning("Processing text.txt interrupted; file retained")
-                    continue
-                with server.file_lock:
-                    current = path.stat()
-                    if signature(before) != signature(after) or signature(after) != signature(current):
-                        logger.error("text.txt changed during processing; file retained until changed")
-                        blocked = signature(current)
-                        continue
-                    path.unlink()
-                    blocked = None
-            except (OSError, UnicodeError, ValueError, RuntimeError) as error:
-                report(logger, error, "Failed to process text.txt; file retained until changed")
-                try:
-                    blocked = signature(path.stat())
-                except FileNotFoundError:
-                    blocked = None
-                except OSError as stat_error:
-                    report(logger, stat_error, "Could not inspect text.txt; worker stopped")
-                    stop.set()
+                        with server.file_lock:
+                            try:
+                                file = path.open("r", encoding="utf-8", newline=None)
+                            except FileNotFoundError:
+                                continue
+                        with file:
+                            before = os.fstat(file.fileno())
+                            if blocked.get(path.name) == signature(before):
+                                continue
+                            log_file_read(logger, name)
+                            completed = process(file, stop)
+                            after = os.fstat(file.fileno())
+                        if not completed:
+                            logger.warning("Processing %s interrupted; file retained", name)
+                            break
+                        with server.file_lock:
+                            current = path.stat()
+                            if signature(before) != signature(after) or signature(after) != signature(current):
+                                logger.error("%s changed during processing; file retained until changed", name)
+                                blocked[path.name] = signature(current)
+                                continue
+                            path.unlink()
+                            blocked.pop(path.name, None)
+                    except (OSError, UnicodeError, ValueError, RuntimeError) as error:
+                        report(logger, error, f"Failed to process {name}; file retained until changed")
+                        try:
+                            blocked[path.name] = signature(path.stat())
+                        except FileNotFoundError:
+                            blocked.pop(path.name, None)
+                        except OSError as stat_error:
+                            report(logger, stat_error, f"Could not inspect {name}; worker stopped")
+                            stop.set()
+            except OSError as error:
+                report(logger, error, "Failed to scan the text spool; worker stopped")
+                stop.set()
 
     thread = threading.Thread(target=run, name=f"{logger.name}-text-worker")
     thread.start()

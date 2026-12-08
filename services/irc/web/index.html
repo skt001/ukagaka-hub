@@ -11,11 +11,15 @@
   <header><h1>IRC</h1><p>APIリファレンスとファイル操作</p></header>
   <main>
     <section>
+      <h2>チャット</h2>
+      <p><a href="/chat.html">チャット画面</a> — チャンネルログを見ながら発言できます。</p>
+    </section>
+    <section>
       <h2>平文を発言する</h2>
-      <p><code>api/text.txt</code> に平文を書きます。行ごとに起動時に最初に指定したチャンネルへ送ります。空行は無視し、各行は既定で2秒間隔で <code>api/command.txt</code> に追加します。実際の送信間隔は保証されません。</p>
+      <p><code>api/text.d/</code> に平文のファイルを置きます。ファイル名の順に処理し、終わったファイルから削除します。行ごとに起動時に最初に指定したチャンネルへ送ります。空行は無視し、各行は既定で2秒間隔で <code>api/command.txt</code> に追加します。実際の送信間隔は保証されません。</p>
       <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
-      <button id="plain-send">平文ファイルを作成・上書き</button><pre id="plain-result" aria-live="polite"></pre>
-      <p>処理中に上書きすると内容が失われたり重複したりする場合があります。前のファイルが消えるまで次を書かないでください。</p>
+      <button id="plain-send">平文ファイルを投入</button><pre id="plain-result" aria-live="polite"></pre>
+      <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
     </section>
     <section>
       <h2>IRCコマンドを送る</h2>

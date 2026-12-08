@@ -13,7 +13,7 @@
 
 ## WSLにuvを入れる
 
-WSLのターミナルで、[uv公式のインストーラー](https://docs.astral.sh/uv/getting-started/installation/)を使用します。必要なら公式ページの方法でスクリプトを事前に確認してください。
+WSLのターミナルで、[uv公式のインストーラー](https://docs.astral.sh/uv/getting-started/installation/)を使用します。必要なら公式ページの方法でスクリプトを事前に確認してください。補助ツールの `helper/uv-install.sh` は、インストーラーをダウンロードして保存先を表示し、確認してから実行します。
 
 ```sh
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -35,7 +35,7 @@ uv --version
 
 ## Windowsにuvを入れる
 
-WindowsのPowerShellまたはCMDで、WinGetを使う例です。
+WindowsのPowerShellまたはCMDで、WinGetを使う例です。補助ツールの `helper/uvインストール.bat` をダブルクリックしても同じ導入ができます。
 
 ```powershell
 winget install --id=astral-sh.uv -e

@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from common.instance import service_instance
-from common.web_api import add_log_argument, configure_server, enqueue, escape_text, load_config, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
+from common.web_api import add_log_argument, apply_section, configure_server, enqueue, escape_text, load_config, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
 
 LOG = logging.getLogger("sstp.system")
 CLIENT = logging.getLogger("sstp.client")
@@ -298,7 +298,7 @@ def start_queues(server):
 def process_text(server, file, stop):
     text = file.read()
     if not text.strip():
-        raise ValueError("text.txt must not be empty")
+        raise ValueError("plain text input must not be empty")
     script = "\\0" + escape_text(text) + "\\e"
     validate_script(script)
     enqueue(server, "send.txt", {"script": script})
@@ -308,14 +308,6 @@ def process_text(server, file, stop):
 class Handler(WebFiles, BaseHTTPRequestHandler):
     server_version = "UkagakaSSTP/1"
     service = "sstp"
-
-    def reply(self, status, body):
-        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
 
     def do_GET(self):
         if self.path == "/health":
@@ -349,12 +341,6 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
             return
         self.reply(202, {"status": "queued"})
 
-    def do_PUT(self):
-        self.write_file("replace")
-
-    def do_DELETE(self):
-        self.write_file("delete")
-
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -378,27 +364,13 @@ def parse_args(argv=None):
     defaults = {
         "listen_host": "127.0.0.1", "listen_port": 8092,
         "target_host": "127.0.0.1", "target_port": 9821,
-        "client_host": "127.0.0.1", "client_port": 9801, "client_timeout": 5,
+        "client_host": "0.0.0.0", "client_port": 9801, "client_timeout": 5,
         "sender": "UkagakaHub", "charset": "UTF-8", "timeout": 5,
-        "use_target": True, "use_voicevox": False, "voicevox_url": "http://127.0.0.1:8093",
+        "use_target": True, "use_voicevox": True, "voicevox_url": "http://127.0.0.1:8093",
     }
     path = Path(args.config if args.config is not None else ".ukagaka")
     config = load_config(parser, path, args.config is not None)
-    section = config.get("sstp", {})
-    if not isinstance(section, dict):
-        parser.error("[sstp] must be a table")
-    for key, value in section.items():
-        if key not in defaults:
-            parser.error(f"unknown [sstp] setting: {key}")
-        expected = type(defaults[key])
-        if not (
-            type(value) is expected
-            or key in ("timeout", "client_timeout") and type(value) is float
-        ):
-            parser.error(f"invalid type for [sstp].{key}")
-    for key, default in defaults.items():
-        if getattr(args, key) is None:
-            setattr(args, key, section.get(key, default))
+    apply_section(parser, args, config, "sstp", defaults, numeric={"timeout", "client_timeout"})
     ports = (args.target_port, args.client_port, args.listen_port)
     if (
         not math.isfinite(args.timeout) or args.timeout <= 0

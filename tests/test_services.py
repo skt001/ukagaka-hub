@@ -119,9 +119,9 @@ class ServiceTests(unittest.TestCase):
 
     def test_plain_file_read_is_logged_without_content(self):
         root = Path(self.directory.name)
-        (root / "api").mkdir()
+        (root / "api" / "text.d").mkdir(parents=True)
         server = SimpleNamespace(file_root=root, file_lock=threading.Lock())
-        path = root / "api" / "text.txt"
+        path = root / "api" / "text.d" / "0001.txt"
         path.write_text("private content", encoding="utf-8")
         logger = logging.getLogger("plain-log-test.system")
         with self.assertLogs("plain-log-test.server", level="INFO") as logs:
@@ -134,7 +134,28 @@ class ServiceTests(unittest.TestCase):
             finally:
                 stop.set()
                 thread.join(3)
-        self.assertEqual([record.getMessage() for record in logs.records], ["Reading api/text.txt"])
+        self.assertEqual([record.getMessage() for record in logs.records], ["Reading api/text.d/0001.txt"])
+
+    def test_plain_spool_processes_files_in_name_order(self):
+        root = Path(self.directory.name)
+        (root / "api" / "text.d").mkdir(parents=True)
+        server = SimpleNamespace(file_root=root, file_lock=threading.Lock())
+        spool = root / "api" / "text.d"
+        (spool / "0002.txt").write_text("second", encoding="utf-8")
+        (spool / "0001.txt").write_text("first", encoding="utf-8")
+        seen = []
+        stop, thread = web_api.start_text_worker(
+            server, lambda file, stop: seen.append(file.read()) or True,
+            logging.getLogger("spool-test"))
+        try:
+            deadline = time.monotonic() + 3
+            while len(seen) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            stop.set()
+            thread.join(3)
+        self.assertEqual(seen, ["first", "second"])
+        self.assertEqual(list(spool.glob("*.txt")), [])
 
     def test_plain_sstp_file_is_converted_and_consumed(self):
         FakeSSTP.messages = []
@@ -225,11 +246,11 @@ class ServiceTests(unittest.TestCase):
 
     def test_plain_irc_file_queues_lines_with_interval(self):
         root = Path(self.directory.name)
-        (root / "api").mkdir()
+        (root / "api" / "text.d").mkdir(parents=True)
         server = SimpleNamespace(file_root=root, file_lock=threading.Lock(),
                                  bot=SimpleNamespace(args=SimpleNamespace(
                                      channel=["#one", "#two"], interval=0.3)))
-        path = root / "api" / "text.txt"
+        path = root / "api" / "text.d" / "0001.txt"
         path.write_text("hello\n\nworld\n", encoding="utf-8")
         stop, thread = web_api.start_text_worker(
             server, lambda file, stop: irc.process_text(server, file, stop), irc.LOG
@@ -250,9 +271,9 @@ class ServiceTests(unittest.TestCase):
 
     def test_changed_plain_file_is_retained_until_changed_again(self):
         root = Path(self.directory.name)
-        (root / "api").mkdir()
+        (root / "api" / "text.d").mkdir(parents=True)
         server = SimpleNamespace(file_root=root, file_lock=threading.Lock())
-        path = root / "api" / "text.txt"
+        path = root / "api" / "text.d" / "0001.txt"
         path.write_text("old", encoding="utf-8")
         started, resume = threading.Event(), threading.Event()
 
@@ -387,7 +408,14 @@ class ServiceTests(unittest.TestCase):
         ):
             with self.subTest(address=address), self.assertLogs(logger, level="INFO") as logs:
                 web_api.log_web_ui(logger, SimpleNamespace(server_address=address))
-            self.assertEqual(logs.records[0].getMessage(), f"Web UI: {url}")
+            messages = [record.getMessage() for record in logs.records]
+            self.assertEqual(messages[-1], f"Web UI: {url}")
+            warnings = [record for record in logs.records if record.levelname == "WARNING"]
+            if address[0] == "127.0.0.1":
+                self.assertEqual(warnings, [])
+            else:
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("no authentication", warnings[0].getMessage())
 
     def test_report_level_comes_from_error(self):
         log = logging.getLogger("report-test")
@@ -619,6 +647,42 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
         bot.enqueue_event("alice", "#test", "incoming", False)
         bot.enqueue_event("bot", "#test", "own", False, own=True)
         self.assertTrue(bot.events.empty())
+
+    async def test_channel_log_records_mirc_style_lines(self):
+        args = SimpleNamespace(nick="bot", username="test", use_hub=False,
+                               hub_url="http://127.0.0.1:1", hub_timeout=1)
+        bot = irc.IRC(args)
+        bot.registered = True
+        sent = []
+
+        async def send_upstream(line):
+            sent.append(line)
+        bot.send_upstream = send_upstream
+        with tempfile.TemporaryDirectory() as directory:
+            bot.chat_log = irc.ChannelLog(Path(directory) / "log")
+            await bot.handle_upstream(":bot!test@hub JOIN :#test")
+            await bot.handle_upstream(":alice!alice@host JOIN :#test")
+            await bot.handle_upstream(":alice!alice@host PRIVMSG #test :hello")
+            await bot.handle_upstream(":alice!alice@host PRIVMSG #test :\x01ACTION waves\x01")
+            await bot.send_command("PRIVMSG #test :own words")
+            await bot.handle_upstream(":alice!alice@host NICK :alice2")
+            await bot.handle_upstream(":alice2!alice@host PART #test :bye")
+            await bot.handle_upstream(":bob!bob@host PRIVMSG #other :not logged")
+            bot.chat_log.close_all()
+            lines = (Path(directory) / "log" / "#test.log").read_text(encoding="utf-8").splitlines()
+            self.assertFalse((Path(directory) / "log" / "#other.log").exists())
+        self.assertRegex(lines[0], r"^Session Start: \w{3} \w{3} \d{2} \d{2}:\d{2}:\d{2} \d{4}$")
+        self.assertEqual(lines[1], "Session Ident: #test")
+        self.assertRegex(lines[2], r"^\[\d{2}:\d{2}\] \* Now talking in #test$")
+        self.assertRegex(lines[3], r"^\[\d{2}:\d{2}\] \* alice \(alice@host\) has joined #test$")
+        self.assertRegex(lines[4], r"^\[\d{2}:\d{2}\] <alice> hello$")
+        self.assertRegex(lines[5], r"^\[\d{2}:\d{2}\] \* alice waves$")
+        self.assertRegex(lines[6], r"^\[\d{2}:\d{2}\] <bot> own words$")
+        self.assertRegex(lines[7], r"^\[\d{2}:\d{2}\] \* alice is now known as alice2$")
+        self.assertRegex(lines[8], r"^\[\d{2}:\d{2}\] \* alice2 \(alice@host\) has left #test \(bye\)$")
+        self.assertRegex(lines[9], r"^Session Close: \w{3} \w{3} \d{2} \d{2}:\d{2}:\d{2} \d{4}$")
+        self.assertEqual(len(lines), 10)
+        self.assertEqual(sent, ["PRIVMSG #test :own words"])
 
     async def test_initial_connect_failure_retries_instead_of_stopping(self):
         class StopRetry(Exception):

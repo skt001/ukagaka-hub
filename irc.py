@@ -16,13 +16,14 @@ import ssl
 import string
 import threading
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from common.instance import service_instance
-from common.web_api import add_log_argument, configure_server, enqueue, load_config, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
+from common.web_api import add_log_argument, apply_section, configure_server, enqueue, load_config, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
 
 LOG = logging.getLogger("irc.system")
 CLIENT = logging.getLogger("irc.client")
@@ -52,6 +53,72 @@ def irc_fold(value):
     return value.lower().translate(str.maketrans("[]\\^", "{}|~"))
 
 
+def is_channel(name):
+    return name.startswith(("#", "&", "+", "!"))
+
+
+class ChannelLog:
+    """mIRC-style channel logs: one <channel>.log file per channel.
+
+    A session runs from the bot joining a channel to it leaving or the
+    connection ending. Utterances are "[HH:MM] <nick> text", actions and
+    other events are "[HH:MM] * ...", as in common IRC log practice.
+    """
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.sessions = {}
+
+    @staticmethod
+    def stamp(moment):
+        return moment.strftime("%H:%M")
+
+    @staticmethod
+    def fulldate(moment):
+        return moment.strftime("%a %b %d %H:%M:%S %Y")
+
+    def append(self, channel, lines):
+        path = self.root / f"{channel}.log"
+        try:
+            with path.open("a", encoding="utf-8", newline="\n") as file:
+                for line in lines:
+                    file.write(line + "\n")
+        except OSError as error:
+            report(LOG, error, f"Could not write channel log {path.name}")
+
+    def post(self, channel, body):
+        self.append(channel, [f"[{self.stamp(datetime.now())}] {body}"])
+
+    def start(self, channel):
+        key = irc_fold(channel)
+        if key in self.sessions:
+            return
+        self.sessions[key] = channel
+        path = self.root / f"{channel}.log"
+        try:
+            nonempty = path.stat().st_size > 0
+        except OSError:
+            nonempty = False
+        now = datetime.now()
+        lines = [""] if nonempty else []
+        lines += [
+            f"Session Start: {self.fulldate(now)}",
+            f"Session Ident: {channel}",
+            f"[{self.stamp(now)}] * Now talking in {channel}",
+        ]
+        self.append(channel, lines)
+
+    def close(self, channel):
+        name = self.sessions.pop(irc_fold(channel), None)
+        if name is not None:
+            self.append(name, [f"Session Close: {self.fulldate(datetime.now())}"])
+
+    def close_all(self):
+        for channel in list(self.sessions.values()):
+            self.close(channel)
+
+
 def post_event(url, event, timeout):
     data = json.dumps(event, ensure_ascii=False).encode("utf-8")
     request = Request(url.rstrip("/") + "/v1/events/irc", data=data,
@@ -78,7 +145,7 @@ def process_text(server, file, stop):
         enqueue(server, "command.txt", {"line": command})
         first = False
     if first:
-        raise ValueError("text.txt must contain a non-empty line")
+        raise ValueError("plain text input must contain a non-empty line")
     return True
 
 
@@ -96,10 +163,6 @@ def process_queued_command(server, body):
 class Handler(WebFiles, BaseHTTPRequestHandler):
     server_version = "UkagakaIRC/1"
     service = "irc"
-
-    def reply(self, status, body):
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        self.send_data(status, data, "application/json; charset=utf-8")
 
     def do_GET(self):
         if self.path == "/health":
@@ -138,12 +201,6 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
             return
         self.reply(200, {"status": "sent"})
 
-    def do_PUT(self):
-        self.write_file("replace")
-
-    def do_DELETE(self):
-        self.write_file("delete")
-
 
 class IRC:
     def __init__(self, args):
@@ -158,6 +215,7 @@ class IRC:
         self.members = {}
         self.names_in_progress = {}
         self.events = asyncio.Queue(maxsize=256)
+        self.chat_log = None
 
     async def send_upstream(self, line):
         if "\r" in line or "\n" in line or "\x00" in line:
@@ -179,6 +237,12 @@ class IRC:
             raise ConnectionError("IRC is not connected")
         await self.send_upstream(line)
         if command == "PRIVMSG" and len(params) >= 2:
+            if self.chat_log is not None and is_channel(params[0]) and irc_fold(params[0]) in self.joined:
+                text = params[1]
+                if text.startswith("\x01ACTION ") and text.endswith("\x01"):
+                    self.chat_log.post(params[0], f"* {self.nick} {text[8:-1]}")
+                elif not text.startswith("\x01"):
+                    self.chat_log.post(params[0], f"<{self.nick}> {text}")
             await self.broadcast(
                 f":{self.nick}!{self.args.username}@hub PRIVMSG {params[0]} :{params[1]}",
                 exclude=exclude,
@@ -274,8 +338,71 @@ class IRC:
         elif command == "TOPIC" and len(params) >= 2:
             self.topics[irc_fold(params[0])] = params[1]
 
+    def log_upstream(self, prefix, command, params):
+        """Record one upstream line in the channel log, in mIRC style.
+
+        Runs before update_state, so membership still describes the moment
+        the line arrived (a QUIT, for example, is logged to every channel
+        the speaker was in).
+        """
+        log = self.chat_log
+        if log is None:
+            return
+        nick = prefix.split("!", 1)[0]
+        userhost = prefix.split("!", 1)[1] if "!" in prefix else ""
+        if command == "JOIN" and params:
+            if irc_fold(nick) == irc_fold(self.nick):
+                log.start(params[0])
+            elif irc_fold(params[0]) in self.joined:
+                log.post(params[0], f"* {nick} ({userhost}) has joined {params[0]}")
+            return
+        if command in ("QUIT", "NICK") and params is not None:
+            for key, members in self.members.items():
+                if irc_fold(nick) not in members:
+                    continue
+                channel = self.joined.get(key)
+                if channel is None:
+                    continue
+                if command == "QUIT":
+                    reason = params[0] if params else ""
+                    log.post(channel, f"* {nick} ({userhost}) Quit (Quit: {reason})")
+                elif params:
+                    log.post(channel, f"* {nick} is now known as {params[0]}")
+            return
+        if not params or not is_channel(params[0]) or irc_fold(params[0]) not in self.joined:
+            return
+        channel, text = params[0], params[1] if len(params) >= 2 else ""
+        if command == "PRIVMSG" and len(params) >= 2:
+            if text.startswith("\x01ACTION ") and text.endswith("\x01"):
+                log.post(channel, f"* {nick} {text[8:-1]}")
+            elif not text.startswith("\x01"):
+                log.post(channel, f"<{nick}> {text}")
+        elif command == "NOTICE" and len(params) >= 2 and not text.startswith("\x01"):
+            log.post(channel, f"-{nick}- {text}")
+        elif command == "PART":
+            if irc_fold(nick) == irc_fold(self.nick):
+                log.close(channel)
+            else:
+                line = f"* {nick} ({userhost}) has left {channel}"
+                if len(params) >= 2:
+                    line += f" ({params[1]})"
+                log.post(channel, line)
+        elif command == "KICK" and len(params) >= 2:
+            if irc_fold(params[1]) == irc_fold(self.nick):
+                log.close(channel)
+            else:
+                line = f"* {nick} has kicked {params[1]} from {channel}"
+                if len(params) >= 3:
+                    line += f" ({params[2]})"
+                log.post(channel, line)
+        elif command == "TOPIC" and len(params) >= 2:
+            log.post(channel, f"* {nick} changes topic to '{params[1]}'")
+        elif command == "MODE" and len(params) >= 2:
+            log.post(channel, f"* {nick} sets mode: {' '.join(params[1:])}")
+
     async def handle_upstream(self, line):
         prefix, command, params = parse_line(line)
+        self.log_upstream(prefix, command, params)
         self.update_state(prefix, command, params)
         if command == "PING":
             await self.send_upstream(f"PONG :{params[-1] if params else ''}")
@@ -342,6 +469,8 @@ class IRC:
             except (PeerError, OSError, ValueError) as error:
                 CLIENT.warning("IRC connection ended: %s; retrying in %ds", error, delay)
             finally:
+                if self.chat_log is not None:
+                    self.chat_log.close_all()
                 self.registered = False
                 self.joined.clear()
                 self.members.clear()
@@ -459,6 +588,7 @@ class IRC:
             raise
         http.bot = self
         http.loop = asyncio.get_running_loop()
+        self.chat_log = ChannelLog(http.file_root / "log")
         queue_stop, queue_thread = start_worker(
             http, {"command.txt": lambda body: process_queued_command(http, body)}, LOG
         )
@@ -514,8 +644,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     defaults = {
         "server": "dh.ircnet.ne.jp", "port": 6697, "tls": True,
-        "nick": None, "username": None, "realname": "Ukagaka HUB",
-        "channel": None, "password_env": None, "client_port": 16667,
+        "nick": None, "username": "Ukagaka_HUB", "realname": "Ukagaka HUB",
+        "channel": ["#ukagaka-hub"], "password_env": None, "client_port": 16667,
         "use_hub": True, "hub_url": "http://127.0.0.1:8090", "hub_timeout": 15,
         "connect_timeout": 15,
         "interval": 2.0,
@@ -523,30 +653,15 @@ def parse_args(argv=None):
     }
     path = Path(args.config if args.config is not None else ".ukagaka")
     config = load_config(parser, path, args.config is not None)
-    section = config.get("irc", {})
-    if not isinstance(section, dict):
-        parser.error("[irc] must be a table")
-    for key, value in section.items():
-        if key not in defaults:
-            parser.error(f"unknown [irc] setting: {key}")
-        expected = {
-            "nick": str, "username": str, "channel": list, "password_env": str,
-        }.get(key, type(defaults[key]))
-        if not (type(value) is expected or key in ("hub_timeout", "connect_timeout", "interval") and type(value) in (int, float)):
-            parser.error(f"invalid type for [irc].{key}")
-        if key == "channel" and not all(isinstance(item, str) for item in value):
-            parser.error("[irc].channel must contain only strings")
-    for key, default in defaults.items():
-        if getattr(args, key) is None:
-            setattr(args, key, section.get(key, default))
-    if args.nick is None or args.username is None or args.channel is None:
-        identity = "".join(secrets.choice(string.ascii_lowercase) for _ in range(6))
-        if args.nick is None:
-            args.nick = identity
-        if args.username is None:
-            args.username = identity
-        if args.channel is None:
-            args.channel = ["#" + identity]
+    section = apply_section(
+        parser, args, config, "irc", defaults,
+        numeric={"hub_timeout", "connect_timeout", "interval"},
+        types={"nick": str, "username": str, "channel": list, "password_env": str},
+    )
+    if "channel" in section and not all(isinstance(item, str) for item in section["channel"]):
+        parser.error("[irc].channel must contain only strings")
+    if args.nick is None:
+        args.nick = "".join(secrets.choice(string.ascii_lowercase) for _ in range(6))
     if not all(1 <= port <= 65535 for port in (args.port, args.client_port, args.listen_port)):
         parser.error("port must be between 1 and 65535")
     if not math.isfinite(args.hub_timeout) or args.hub_timeout <= 0:

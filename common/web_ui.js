@@ -30,9 +30,13 @@ if (service === "hub") {
 }
 
 if (service === "irc" || service === "sstp" || service === "voicevox") {
-  byId("plain-send").addEventListener("click", () => request("/files/api/text.txt", {
-    method: "PUT", body: byId("plain-value").value
-  }, byId("plain-result")));
+  byId("plain-send").addEventListener("click", () => {
+    const name = String(Date.now()).padStart(16, "0") + "-" +
+      Math.random().toString(16).slice(2, 8) + ".txt";
+    request(`/files/api/text.d/${name}`, {
+      method: "PUT", body: byId("plain-value").value
+    }, byId("plain-result"));
+  });
 }
 
 byId("files").innerHTML = `

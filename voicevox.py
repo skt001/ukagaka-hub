@@ -27,7 +27,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from common.instance import service_instance
-from common.web_api import WebFiles, add_log_argument, configure_server, enqueue, load_config, log_web_ui, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url
+from common.web_api import WebFiles, add_log_argument, apply_section, configure_server, enqueue, load_config, log_web_ui, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url
 
 LOG = logging.getLogger("voicevox.system")
 SERVER = logging.getLogger("voicevox.server")
@@ -472,10 +472,6 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
     server_version = "UkagakaVoicevox/1"
     service = "voicevox"
 
-    def reply(self, status, body):
-        self.send_data(status, json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                       "application/json; charset=utf-8")
-
     def do_GET(self):
         if self.path == "/health":
             self.reply(200 if self.server.speech_thread.is_alive() else 503, {
@@ -510,12 +506,6 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
             self.reply(500, {"error": "could not write queue"})
             return
         self.reply(202, {"status": "queued"})
-
-    def do_PUT(self):
-        self.write_file("replace")
-
-    def do_DELETE(self):
-        self.write_file("delete")
 
 
 def validate_body(body):
@@ -610,19 +600,7 @@ def parse_args(argv=None):
                 "main": 108, "sub": 3, "interval": 1.0}
     path = Path(args.config if args.config is not None else ".ukagaka")
     config = load_config(parser, path, args.config is not None)
-    section = config.get("voicevox", {})
-    if not isinstance(section, dict):
-        parser.error("[voicevox] must be a table")
-    for key, value in section.items():
-        if key not in defaults:
-            parser.error(f"unknown [voicevox] setting: {key}")
-        if type(value) is not type(defaults[key]) and not (
-            key == "interval" and type(value) in (int, float)
-        ):
-            parser.error(f"invalid type for [voicevox].{key}")
-    for key, default in defaults.items():
-        if getattr(args, key) is None:
-            setattr(args, key, section.get(key, default))
+    apply_section(parser, args, config, "voicevox", defaults, numeric={"interval"})
     try:
         validate_http_url(args.engine)
     except ValueError as error:

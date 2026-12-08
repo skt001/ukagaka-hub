@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IRC チャット</title>
+  <link rel="stylesheet" href="/_ui.css">
+  <style>
+    #log { font-family: ui-monospace, monospace; font-size: .9rem; height: 55vh; overflow-y: auto; border: 1px solid #8888; border-radius: .5rem; padding: .6rem; }
+    #log div { overflow-wrap: anywhere; white-space: pre-wrap; padding: .05rem 0; }
+    .send-row { display: flex; gap: .5rem; margin-top: .8rem; }
+    .send-row input { flex: 1; }
+    .send-row button { margin: 0; }
+    .bar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+    .bar select { padding: .4rem; font: inherit; }
+  </style>
+</head>
+<body data-service="irc">
+  <header><h1>チャット</h1><p>チャンネルログの表示と発言</p></header>
+  <main>
+    <div class="bar">
+      <label>チャンネル <select id="channel"></select></label>
+      <button id="reload">更新</button>
+    </div>
+    <div id="log" aria-live="off"></div>
+    <div class="send-row">
+      <input id="text" placeholder="発言を入力" autocomplete="off">
+      <button id="send">送信</button>
+    </div>
+    <pre id="result" aria-live="polite"></pre>
+    <p>3秒ごとに自動で更新します。自分の発言もログに記録されて表示されます。<code>/me 動作</code> でアクションとして送ります。</p>
+  </main>
+  <script>
+    const channelSelect = document.getElementById("channel");
+    const logView = document.getElementById("log");
+    const textInput = document.getElementById("text");
+    const result = document.getElementById("result");
+    let shown = null;
+
+    function currentChannel() {
+      return channelSelect.value || "";
+    }
+
+    async function loadChannels() {
+      const response = await fetch("/files/log/");
+      const body = await response.json();
+      const channels = (body.files || [])
+        .filter(name => name.startsWith("#") && name.endsWith(".log"))
+        .map(name => name.slice(0, -4));
+      const keep = currentChannel() || decodeURIComponent(location.hash.slice(1));
+      channelSelect.replaceChildren();
+      for (const channel of channels) {
+        const option = document.createElement("option");
+        option.value = channel;
+        option.textContent = channel;
+        channelSelect.appendChild(option);
+      }
+      if (channels.includes(keep)) channelSelect.value = keep;
+      if (!channels.length) result.textContent = "チャンネルログはまだありません。";
+    }
+
+    async function refresh() {
+      const channel = currentChannel();
+      if (!channel) return;
+      const name = encodeURIComponent(channel + ".log");
+      const response = await fetch(`/files/log/${name}?tail=300`);
+      if (!response.ok) { result.textContent = `ログを取得できません: ${response.status}`; return; }
+      const text = await response.text();
+      if (text === shown) return;
+      const nearBottom = logView.scrollHeight - logView.scrollTop - logView.clientHeight < 40;
+      shown = text;
+      logView.replaceChildren();
+      for (const line of text.split("\n")) {
+        if (line === "") continue;
+        const div = document.createElement("div");
+        div.textContent = line;
+        logView.appendChild(div);
+      }
+      if (nearBottom) logView.scrollTop = logView.scrollHeight;
+    }
+
+    async function send() {
+      const channel = currentChannel();
+      const text = textInput.value;
+      if (!channel || !text) return;
+      const line = text.startsWith("/me ")
+        ? `PRIVMSG ${channel} :\x01ACTION ${text.slice(4)}\x01`
+        : `PRIVMSG ${channel} :${text}`;
+      const response = await fetch("/v1/command", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({line}),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        result.textContent = `送信できません: ${body.error || response.status}`;
+        return;
+      }
+      result.textContent = "";
+      textInput.value = "";
+      shown = null;
+      await refresh();
+    }
+
+    channelSelect.addEventListener("change", () => {
+      location.hash = encodeURIComponent(currentChannel());
+      shown = null;
+      refresh();
+    });
+    document.getElementById("reload").addEventListener("click", async () => { await loadChannels(); shown = null; await refresh(); });
+    document.getElementById("send").addEventListener("click", send);
+    textInput.addEventListener("keydown", event => { if (event.key === "Enter") send(); });
+
+    (async () => { await loadChannels(); await refresh(); })();
+    setInterval(async () => { await loadChannels(); await refresh(); }, 3000);
+  </script>
+</body>
+</html>
