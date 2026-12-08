@@ -577,7 +577,7 @@ class IRC:
                 SERVER.warning("IRC client close failed: %s", error)
 
     async def run(self):
-        server = await asyncio.start_server(self.client_session, "127.0.0.1",
+        server = await asyncio.start_server(self.client_session, self.args.client_host,
                                             self.args.client_port, limit=4096)
         try:
             http = ThreadingHTTPServer((self.args.listen_host, self.args.listen_port), Handler)
@@ -632,6 +632,7 @@ def parse_args(argv=None):
     parser.add_argument("--realname")
     parser.add_argument("--channel", action="append")
     parser.add_argument("--password-env")
+    parser.add_argument("--client-host")
     parser.add_argument("--client-port", type=int)
     parser.add_argument("--use-hub", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--hub-url")
@@ -645,7 +646,8 @@ def parse_args(argv=None):
     defaults = {
         "server": "dh.ircnet.ne.jp", "port": 6697, "tls": True,
         "nick": None, "username": "Ukagaka_HUB", "realname": "Ukagaka HUB",
-        "channel": ["#ukagaka-hub"], "password_env": None, "client_port": 16667,
+        "channel": ["#ukagaka-hub"], "password_env": None,
+        "client_host": "0.0.0.0", "client_port": 16667,
         "use_hub": True, "hub_url": "http://127.0.0.1:8090", "hub_timeout": 15,
         "connect_timeout": 15,
         "interval": 2.0,
@@ -674,7 +676,7 @@ def parse_args(argv=None):
         parser.error(f"hub-url {error}")
     if not math.isfinite(args.interval) or args.interval < 0:
         parser.error("interval must be a non-negative finite number")
-    for name in ("server", "nick", "username", "realname", "listen_host"):
+    for name in ("server", "nick", "username", "realname", "listen_host", "client_host"):
         value = getattr(args, name)
         if not value or any(c in value for c in "\r\n\x00"):
             parser.error(f"{name} must not be empty or contain control delimiters")

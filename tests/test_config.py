@@ -44,6 +44,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(irc.parse_args(["--interval", "0.5"]).interval, 0.5)
         self.assertEqual((args.server, args.port, args.tls), ("dh.ircnet.ne.jp", 6697, True))
         self.assertEqual((args.listen_host, args.listen_port), ("0.0.0.0", 8091))
+        self.assertEqual((args.client_host, args.client_port), ("0.0.0.0", 16667))
         self.assertEqual(hub.parse_args([]).listen_port, 8090)
         sstp_args = sstp.parse_args([])
         self.assertEqual(
@@ -63,6 +64,7 @@ username = "user"
 realname = "real"
 channel = ["#one", "#two"]
 password_env = "IRC_PASS"
+client_host = "localhost"
 client_port = 16668
 listen_host = "localhost"
 listen_port = 9001
@@ -94,9 +96,9 @@ timeout = 4.5
         )
         self.assertEqual(args.channel, ["#override"])
         self.assertEqual(
-            (args.password_env, args.client_port, args.hub_url, args.hub_timeout,
-             args.connect_timeout),
-            ("IRC_PASS", 16668, "http://localhost:9000", 4.5, 3.5),
+            (args.password_env, args.client_host, args.client_port, args.hub_url,
+             args.hub_timeout, args.connect_timeout),
+            ("IRC_PASS", "localhost", 16668, "http://localhost:9000", 4.5, 3.5),
         )
         self.assertEqual((args.listen_host, args.listen_port), ("localhost", 9001))
         self.assertEqual(irc.parse_args(["--listen-port", "9003"]).listen_port, 9003)

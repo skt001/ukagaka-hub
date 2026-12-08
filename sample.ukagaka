@@ -16,6 +16,7 @@ username = "Ukagaka_HUB"
 realname = "Ukagaka HUB"
 channel = ["#ukagaka-hub"]
 # password_env = "IRC_PASSWORD"
+client_host = "0.0.0.0"
 client_port = 16667
 listen_host = "0.0.0.0"
 listen_port = 8091
