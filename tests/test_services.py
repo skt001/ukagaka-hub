@@ -757,6 +757,43 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
         bot.update_state("server", "353", ["bot", "=", "#test", "alice"])
         self.assertEqual(bot.member_modes[key][irc.irc_fold("alice")], set())
 
+    def test_irc_fold_respects_casemapping_and_keeps_non_ascii(self):
+        self.assertEqual(irc.irc_fold("Ab[\\]^Ä", "rfc1459"), "ab{|}~Ä")
+        self.assertEqual(irc.irc_fold("Ab[\\]^Ä", "ascii"), "ab[\\]^Ä")
+        self.assertEqual(irc.irc_fold("Ab[\\]^Ä", "rfc1459-strict"), "ab{|}^Ä")
+
+    def test_line_helpers_strip_tags_decode_and_length(self):
+        self.assertEqual(irc.strip_tags("@time=now :alice PRIVMSG #test :hi"),
+                         ":alice PRIVMSG #test :hi")
+        self.assertEqual(irc.decode_line("café\r\n".encode("latin-1")), "café")
+        self.assertTrue(irc.line_too_long(b"x" * 600 + b"\n", irc.CLIENT_TAG_EXTRA))
+        tagged = b"@t=" + b"x" * 600 + b" PRIVMSG #test :hi\r\n"
+        self.assertFalse(irc.line_too_long(tagged, irc.CLIENT_TAG_EXTRA))
+        huge = b"@t=" + b"x" * 9000 + b" PRIVMSG #test :hi\r\n"
+        self.assertTrue(irc.line_too_long(huge, irc.CLIENT_TAG_EXTRA))
+
+    def test_isupport_negation_defaults_and_cleared_topic(self):
+        args = SimpleNamespace(nick="bot", username="test", use_hub=False,
+                               hub_url="http://127.0.0.1:1", hub_timeout=1)
+        bot = irc.IRC(args)
+        bot.update_state("server", "005", ["bot", "CHANTYPES=#", "CASEMAPPING=ascii",
+                                           "PREFIX=(ov)@+", "STATUSMSG=@", "NICKLEN=12",
+                                           "are supported by this server"])
+        self.assertEqual(bot.chantypes, "#")
+        self.assertEqual(bot.fold("[A]"), "[a]")
+        self.assertEqual(bot.statusmsg, "@")
+        self.assertEqual(bot.nicklen, 12)
+        self.assertEqual(bot._channel_name("@#chan"), "#chan")
+        self.assertIsNone(bot._channel_name("+chan"))
+        bot.update_state("alice!u@host", "TOPIC", ["#chan", "hello"])
+        self.assertEqual(bot.topics[bot.fold("#chan")], "hello")
+        bot.update_state("alice!u@host", "TOPIC", ["#chan", ""])
+        self.assertNotIn(bot.fold("#chan"), bot.topics)
+        bot.update_state("server", "005", ["bot", "-CHANTYPES", "-CASEMAPPING",
+                                           "are supported by this server"])
+        self.assertEqual(bot.chantypes, "#&")
+        self.assertEqual(bot.fold("[A]"), "{a}")
+
     async def test_channel_log_sanitizes_windows_invalid_characters(self):
         with tempfile.TemporaryDirectory() as directory:
             log = irc.ChannelLog(Path(directory) / "log")
@@ -1036,15 +1073,22 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
         try:
             writer.write(b"CAP LS 302\r\nNICK guest\r\nUSER guest 0 * :guest\r\nCAP END\r\n")
             await writer.drain()
-            lines = [(await asyncio.wait_for(reader.readline(), 2)).decode().strip() for _ in range(8)]
+            lines = [(await asyncio.wait_for(reader.readline(), 2)).decode().strip() for _ in range(12)]
             self.assertIn(":hub CAP * LS :", lines)
             self.assertIn(":guest!test@hub NICK :bot", lines)
             self.assertIn(":hub 332 bot #test :topic", lines)
             self.assertIn(":hub 353 bot = #test :bot @alice", lines)
+            welcome = [line.split()[1] for line in lines if line.startswith(":hub 00")]
+            self.assertEqual(welcome, ["001", "002", "003", "004", "005"])
             writer.write(b"PRIVMSG #test :hello\r\nWHO #test\r\nPING :test\r\n")
             await writer.drain()
+            for _ in range(100):
+                if "PING :test" in upstream:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(upstream, ["PRIVMSG #test :hello", "WHO #test", "PING :test"])
+            await bot.handle_upstream(":server PONG server :test")
             self.assertEqual((await asyncio.wait_for(reader.readline(), 2)).strip(), b":hub PONG hub :test")
-            self.assertEqual(upstream, ["PRIVMSG #test :hello", "WHO #test"])
             await bot.handle_upstream(":alice!u@host PRIVMSG #test :hello")
             self.assertEqual(
                 (await asyncio.wait_for(reader.readline(), 2)).strip(),
