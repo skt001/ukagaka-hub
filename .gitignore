@@ -17,3 +17,4 @@ __pycache__/
 /services/voice/wav/
 /services/voice/mp3/
 /services/voice/done/
+/review/
