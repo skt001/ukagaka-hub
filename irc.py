@@ -24,12 +24,13 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from common.instance import service_instance
-from common.web_api import add_log_argument, apply_section, configure_server, enqueue, load_config, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
+from common.web_api import add_log_argument, apply_section, configure_server, enqueue, load_config, LOG_BACKUP_COUNT, LOG_MAX_BYTES, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
 
 LOG = logging.getLogger("irc.system")
 CLIENT = logging.getLogger("irc.client")
 SERVER = logging.getLogger("irc.server")
 LINE_LIMIT = 512
+MAX_BODY = 65536
 PING_INTERVAL = 60
 PREFIX_MARKS = (("~", "q"), ("&", "a"), ("@", "o"), ("%", "h"), ("+", "v"))
 PREFIX_LETTERS = frozenset(letter for _, letter in PREFIX_MARKS)
@@ -83,15 +84,29 @@ class ChannelLog:
         return moment.strftime("%a %b %d %H:%M:%S %Y")
 
     def _path(self, channel):
-        name = channel.replace("/", "_").replace("\\", "_")
+        name = "".join(
+            "_" if char in '/\\<>:"|?*' or ord(char) < 32 or ord(char) == 127
+            else char
+            for char in channel)
         return self.root / f"{name}.log"
 
     def append(self, channel, lines):
         path = self._path(channel)
         try:
-            with path.open("a", encoding="utf-8", newline="\n") as file:
-                for line in lines:
-                    file.write(line + "\n")
+            data = "".join(line + "\n" for line in lines).encode("utf-8")
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            # Rotate like the shared service logs (LOG_MAX_BYTES x backups).
+            if size and size + len(data) > LOG_MAX_BYTES:
+                for index in range(LOG_BACKUP_COUNT - 1, 0, -1):
+                    backup = Path(f"{path}.{index}")
+                    if backup.exists():
+                        os.replace(backup, Path(f"{path}.{index + 1}"))
+                os.replace(path, Path(f"{path}.1"))
+            with path.open("ab") as file:
+                file.write(data)
         except OSError as error:
             report(LOG, error, f"Could not write channel log {path.name}")
 
@@ -133,7 +148,7 @@ def post_event(url, event, timeout):
                       headers={"Content-Type": "application/json"})
     with peer("HUB", urlsplit(url).netloc, "no response or request failed"):
         with urlopen(request, timeout=timeout) as response:
-            response.read(65536)
+            response.read(MAX_BODY)
 
 
 def process_text(server, file, stop):
@@ -187,7 +202,7 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 65536:
+            if not 0 < size <= MAX_BODY:
                 raise ValueError("invalid Content-Length")
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict) or set(body) != {"line"} or not isinstance(body["line"], str):
@@ -432,10 +447,12 @@ class IRC:
                 if not bare:
                     continue
                 folded = irc_fold(bare)
-                held = modes.setdefault(folded, set())
-                for char in name[:len(name) - len(bare)]:
-                    if char in mark_to_letter:
-                        held.add(mark_to_letter[char])
+                # A NAMES reply restates each member's prefixes, so replace
+                # instead of unioning with possibly stale modes.
+                held = {mark_to_letter[char]
+                        for char in name[:len(name) - len(bare)]
+                        if char in mark_to_letter}
+                modes[folded] = held
                 mark = next((m for m, letter in self.prefix_marks if letter in held), "")
                 members[folded] = mark + bare
         elif command == "332" and len(params) >= 3:
@@ -941,7 +958,7 @@ def parse_args(argv=None):
         value = getattr(args, name)
         if not value or any(c in value for c in "\r\n\x00"):
             parser.error(f"{name} must not be empty or contain control delimiters")
-    for name in ("server", "nick", "username"):
+    for name in ("server", "nick", "username", "listen_host", "client_host"):
         if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in getattr(args, name)):
             parser.error(f"{name} must be a single token")
     if args.password_env is not None and not args.password_env.strip():

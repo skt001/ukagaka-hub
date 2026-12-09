@@ -97,6 +97,7 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
         if not self.server.use_sstp:
             self.reply(503, {"error": "SSTP forwarding disabled"})
             return
+        name = "events.txt" if self.path == "/v1/events/irc" else "send.txt"
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= MAX_BODY:
@@ -104,10 +105,8 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if self.path == "/v1/events/irc":
                 script_for_event(body)
-                name = "events.txt"
             else:
                 script_for_text(body)
-                name = "send.txt"
             enqueue(self.server, name, body)
         except (ValueError, UnicodeError) as error:
             self.reply(400, {"error": str(error)})
@@ -148,8 +147,10 @@ def parse_args(argv=None):
         parser.error(f"sstp-url {error}")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("timeout must be positive and finite")
-    if not 1 <= args.listen_port <= 65535 or not args.listen_host.strip():
-        parser.error("listen host must be non-empty and port must be between 1 and 65535")
+    if not 1 <= args.listen_port <= 65535 or not args.listen_host.strip() \
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in args.listen_host):
+        parser.error("listen host must be a single host without whitespace "
+                     "and port must be between 1 and 65535")
     args.log_levels = resolve_log(parser, args, config)
     return args
 

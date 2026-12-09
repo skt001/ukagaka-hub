@@ -58,6 +58,10 @@ def segments(script: str) -> list[tuple[int, str]]:
             text.append(nxt)
             i += 2
             continue
+        if nxt == "n":  # escape_text()'s newline encoding, not a tag name
+            text.append("\n")
+            i += 2
+            continue
         if nxt in "01":
             flush()
             scope = int(nxt)
@@ -382,6 +386,10 @@ def parse_args(argv=None):
         args.listen_host, args.target_host, args.client_host, args.sender, args.charset,
     )):
         parser.error("hosts, sender and charset must be non-empty")
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127
+           for value in (args.listen_host, args.target_host, args.client_host)
+           for c in value):
+        parser.error("hosts must be single hosts without whitespace")
     try:
         validate_http_url(args.voice_url)
     except ValueError as error:

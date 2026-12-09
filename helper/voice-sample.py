@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
 """Put self-announcing VOICEVOX sample texts in the voice.py text queue.
 
 The engine's /speakers endpoint supplies character names, styles and IDs.

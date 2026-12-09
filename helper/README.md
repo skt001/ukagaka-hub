@@ -62,7 +62,7 @@ bash helper/link-run.sh
 
 ## 音声サンプル
 
-Windowsでは `voice-sample.bat` をダブルクリックして実行できます。ENGINEは先に起動してください。
+Windowsでは `サンプルボイスの生成.bat` をダブルクリックして実行できます。ENGINEは先に起動してください。
 
 ENGINEを起動し、リポジトリ直下から実行します。
 
@@ -79,7 +79,7 @@ ENGINEの話者一覧から、既定では各キャラクターの「ノーマ�
 
 ## 再生済み音声の削除
 
-Windowsでは `delete-voice.bat` をダブルクリックして実行できます。削除前の確認に `y` または `yes` を入力すると削除します。
+Windowsでは `保存されたボイスを削除.bat` をダブルクリックして実行できます。削除前の確認に `y` または `yes` を入力すると削除します。
 
 リポジトリ直下から実行します。uvを使わない場合は `python3 helper/delete-voice.py`、Windowsでは `py helper/delete-voice.py` でも実行できます。
 

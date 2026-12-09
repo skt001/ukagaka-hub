@@ -4,6 +4,7 @@ import io
 import os
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -200,10 +201,78 @@ timeout = 4.5
                 with self.assertRaises(SystemExit):
                     module.parse_args([])
 
+    def test_peer_urls_reject_query_fragment_userinfo_and_whitespace(self):
+        cases = (
+            (hub, '[hub]\nsstp_url = "http://127.0.0.1:8092?x=1"\n'),
+            (irc, '[irc]\nhub_url = "http://127.0.0.1:8090#frag"\n'),
+            (sstp, '[sstp]\nvoice_url = "http://user:pass@127.0.0.1:8093"\n'),
+            (voice, '[voice]\nengine = "http://127.0.0.1:50021?x=1"\n'),
+            (hub, '[hub]\nsstp_url = "http://127.0.0.1:8092?"\n'),
+        )
+        for module, config in cases:
+            self.path.write_text(config, encoding="utf-8")
+            with self.subTest(module=module.__name__, config=config.strip()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    module.parse_args([])
+
+    def test_listen_and_target_hosts_reject_whitespace(self):
+        cases = (
+            (hub, ["--listen-host", "127.0.0.1 evil"]),
+            (irc, ["--listen-host", "local host"]),
+            (irc, ["--client-host", "local host"]),
+            (sstp, ["--listen-host", "local host"]),
+            (sstp, ["--target-host", "local host"]),
+            (sstp, ["--client-host", "local host"]),
+            (voice, ["--listen-host", "local host"]),
+        )
+        for module, argv in cases:
+            with self.subTest(module=module.__name__, argv=argv), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    module.parse_args(argv)
+
     def test_explicit_config_does_not_merge_default_file(self):
         self.path.write_text('[hub]\nlisten_port = 1234\n', encoding="utf-8")
         Path("other.ukagaka").write_text("[hub]\n", encoding="utf-8")
         self.assertEqual(hub.parse_args(["--config", "other.ukagaka"]).listen_port, 8090)
+
+    def test_sample_configs_differ_only_in_listen_hosts_and_load_for_every_service(self):
+        listen_keys = {"listen_host", "client_host"}
+        samples = {}
+        for name in ("sample-local.ukagaka", "sample-lan.ukagaka"):
+            with (ROOT / name).open("rb") as file:
+                samples[name] = tomllib.load(file)
+        local = samples["sample-local.ukagaka"]
+        lan = samples["sample-lan.ukagaka"]
+        self.assertEqual(
+            {(section, key) for section, values in local.items()
+             for key in values if key in listen_keys},
+            {("irc", "client_host"), ("irc", "listen_host"), ("hub", "listen_host"),
+             ("sstp", "listen_host"), ("sstp", "client_host"), ("voice", "listen_host")},
+        )
+        self.assertEqual(set(local), set(lan))
+        for section, values in local.items():
+            self.assertEqual(set(values), set(lan[section]), section)
+            for key, value in values.items():
+                if key in listen_keys:
+                    self.assertEqual(value, "127.0.0.1", f"{section}.{key}")
+                    self.assertEqual(lan[section][key], "0.0.0.0", f"{section}.{key}")
+                else:
+                    self.assertEqual(value, lan[section][key], f"{section}.{key}")
+        for module in (hub, irc, sstp, voice):
+            with self.subTest(module=module.__name__):
+                parsed = {}
+                for name, host in (("sample-local.ukagaka", "127.0.0.1"),
+                                   ("sample-lan.ukagaka", "0.0.0.0")):
+                    args = module.parse_args(["--config", str(ROOT / name)])
+                    self.assertEqual(args.listen_host, host)
+                    if hasattr(args, "client_host"):
+                        self.assertEqual(args.client_host, host)
+                    parsed[name] = {key: value for key, value in vars(args).items()
+                                    if key not in listen_keys | {"nick", "config"}}
+                self.assertEqual(parsed["sample-local.ukagaka"],
+                                 parsed["sample-lan.ukagaka"])
 
 
 if __name__ == "__main__":

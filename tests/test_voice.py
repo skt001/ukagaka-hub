@@ -22,7 +22,7 @@ from urllib.request import Request, urlopen
 
 import sstp
 import voice
-from common.web_api import enqueue, start_text_worker
+from common.web_api import enqueue, escape_text, start_text_worker
 
 
 class VoiceTests(unittest.TestCase):
@@ -278,6 +278,16 @@ class VoiceTests(unittest.TestCase):
         script = r"\0こんにちは\s[10]\\\%\1世界\w3\0終わり\e"
         self.assertEqual(sstp.segments(script), [(0, "こんにちは\\%"),
                                                  (1, "世界"), (0, "終わり")])
+
+    def test_segments_preserve_words_after_escaped_newlines(self):
+        for text in ("line1\nline2 second", "hello\nworld again",
+                     "日本語\nEnglish words", "\nleading", "a\n\nb",
+                     "line\n[foo] bar"):
+            script = r"\0" + escape_text(text) + r"\e"
+            self.assertEqual(sstp.segments(script), [(0, text)], text)
+        # Other SakuraScript tags are still skipped for voice.
+        self.assertEqual(sstp.segments(r"\0hello\s[10] world\e"),
+                         [(0, "hello world")])
 
     def test_speech_split_uses_natural_boundaries_and_limits_long_text(self):
         text = "短い文。次の文。" + "あ" * 50 + "、" + "い" * 80 + "。"

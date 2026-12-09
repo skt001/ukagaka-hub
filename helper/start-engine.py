@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
 """Start the VOICEVOX ENGINE (Windows install, or ./voicevox-run on Linux),
 or reuse one already listening.
 

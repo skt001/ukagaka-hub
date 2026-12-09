@@ -1,9 +1,11 @@
 # TOML: omit any setting to use its built-in default.
-# The listen settings are open (0.0.0.0) so the services can be reached
-# from other devices on the home network. See the README section
-# 「想定している環境とお願い」 for the assumed environment. To keep a
-# service on this machine only, set its listen_host (or client_host for
-# the SSTP input) to "127.0.0.1".
+# LANからも使う場面向けのサンプルです（sample-lan.ukagaka）。
+# 警告: 全担当の待ち受けは 0.0.0.0（全IPv4インターフェイス）で、認証はありません。
+# 同じLAN上の誰でも無認証で HTTP API・ファイル操作・IRCローカル口・SSTP受信口を
+# 操作できるリスクが残ります。信頼できないネットワークやインターネットへ
+# 直接つながる端末では使わないでください。
+# ポート・連携先URL・話者IDなど待ち受け以外の項目は sample-local.ukagaka と同じです。
+# コードの組み込み既定値（待ち受け 0.0.0.0）と同等の待ち受けです。
 [irc]
 # Forward IRC events to the HUB service.
 use_hub = true

@@ -2,9 +2,12 @@
 
 import json
 import logging
+import logging.handlers
 import mimetypes
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 import tomllib
@@ -27,6 +30,8 @@ LEVELS = {
 DEFAULT_CONSOLE = {"server": "warn", "client": "warn", "system": "info"}
 CONFIG_SECTIONS = {"irc", "hub", "sstp", "voice", "log"}
 LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+LOG_MAX_BYTES = 1024 * 1024
+LOG_BACKUP_COUNT = 3
 LOG_HEADER = re.compile(rb"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (DEBUG|INFO|WARNING|ERROR|CRITICAL) ")
 # Pages and assets shared by every service (served from the script directory).
 SHARED = {
@@ -118,14 +123,20 @@ def validate_http_url(value, allow_empty=False):
         url = urlsplit(value)
         if url.scheme not in ("http", "https") or not url.hostname:
             raise ValueError("invalid URL")
+        # Callers append paths such as "/v1/send" to this URL, so query,
+        # fragment and userinfo components can never work and fail late.
+        if url.username is not None or url.password is not None or url.query or url.fragment \
+                or "?" in value or "#" in value \
+                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("invalid URL")
         if url.port is not None and not 1 <= url.port <= 65535:
             raise ValueError("invalid port")
     except ValueError as error:
         raise ValueError("must be a valid HTTP(S) URL") from error
 
 
-class LogFileHandler(logging.FileHandler):
-    """A FileHandler that terminates records with LF on every platform."""
+class LogFileHandler(logging.handlers.RotatingFileHandler):
+    """A rotating FileHandler that terminates records with LF on every platform."""
 
     def _open(self):
         return open(self.baseFilename, self.mode, encoding=self.encoding,
@@ -143,7 +154,9 @@ def setup_logging(service, levels):
         for handler in list(logger.handlers):
             logger.removeHandler(handler)
             handler.close()
-        file_handler = LogFileHandler(root / "log" / f"{channel}.log", encoding="utf-8")
+        file_handler = LogFileHandler(root / "log" / f"{channel}.log",
+                                      maxBytes=LOG_MAX_BYTES,
+                                      backupCount=LOG_BACKUP_COUNT, encoding="utf-8")
         file_handler.setFormatter(formatter)
         console = logging.StreamHandler()
         console.setFormatter(formatter)
@@ -273,6 +286,18 @@ class WebFiles:
         self.end_headers()
         self.wfile.write(data)
 
+    def send_file(self, status, source, content_type):
+        """Stream an open binary file without loading it into memory."""
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(os.fstat(source.fileno()).st_size))
+        self.end_headers()
+        try:
+            shutil.copyfileobj(source, self.wfile, length=65536)
+        except OSError:
+            pass
+
     def log_query(self, area):
         query = parse_qs(urlsplit(self.path).query)
         tail = query.get("tail", [None])[0]
@@ -316,20 +341,30 @@ class WebFiles:
                 target = self.file_path(area, name)
                 if area == "api" and (Path(name).suffix != ".txt" or target.suffix != ".txt"):
                     raise ValueError("api files must end in .txt")
-                if tail is not None or level is not None:
-                    data = select_log(target, tail, level)
-                else:
-                    data = target.read_bytes()
             except ValueError as error:
                 self.reply(403, {"error": str(error)})
                 return
+            if tail is not None or level is not None:
+                try:
+                    data = select_log(target, tail, level)
+                except FileNotFoundError:
+                    self.reply(404, {"error": "file not found"})
+                    return
+                except OSError as error:
+                    self.reply(500, {"error": str(error)})
+                    return
+                self.send_data(200, data, "text/plain; charset=utf-8")
+                return
+            try:
+                source = target.open("rb")
             except FileNotFoundError:
                 self.reply(404, {"error": "file not found"})
                 return
             except OSError as error:
                 self.reply(500, {"error": str(error)})
                 return
-            self.send_data(200, data, "text/plain; charset=utf-8")
+            with source:
+                self.send_file(200, source, "text/plain; charset=utf-8")
             return
         if path in SHARED:
             target = SHARED_ROOT / SHARED[path]
@@ -357,25 +392,41 @@ class WebFiles:
         if not path.startswith("/files/api/"):
             self.reply(404, {"error": "not found"})
             return
+        temporary = None
         try:
             name = path[len("/files/api/"):]
             target = self.file_path("api", name)
             if Path(name).suffix != ".txt" or target.suffix != ".txt":
                 raise ValueError("api files must end in .txt")
-            if operation != "delete":
+            if operation == "delete":
+                with self.server.file_lock:
+                    target.unlink()
+            else:
                 length = self.headers.get("Content-Length")
                 if length is None or not length.isascii() or not length.isdigit():
                     raise ValueError("valid Content-Length required")
                 size = int(length)
-                data = self.rfile.read(size)
-                if len(data) != size:
-                    raise ValueError("incomplete request body")
-            with self.server.file_lock:
-                if operation == "delete":
-                    target.unlink()
-                else:
-                    with target.open("ab" if operation == "append" else "wb") as file:
-                        file.write(data)
+                # Stream the body in fixed-size chunks so memory stays
+                # bounded however large Content-Length is; the target is
+                # touched only once the whole body has arrived.
+                with tempfile.NamedTemporaryFile(
+                        mode="wb", dir=target.parent, prefix=".tmp-",
+                        delete=False) as staging:
+                    temporary = Path(staging.name)
+                    remaining = size
+                    while remaining:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            raise ValueError("incomplete request body")
+                        staging.write(chunk)
+                        remaining -= len(chunk)
+                with self.server.file_lock:
+                    if operation == "append":
+                        with target.open("ab") as file, temporary.open("rb") as source:
+                            shutil.copyfileobj(source, file, length=65536)
+                    else:
+                        os.replace(temporary, target)
+                        temporary = None
         except ValueError as error:
             self.reply(400, {"error": str(error)})
             return
@@ -385,6 +436,9 @@ class WebFiles:
         except OSError as error:
             self.reply(500, {"error": str(error)})
             return
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         self.reply(200, {"status": "ok"})
 
 

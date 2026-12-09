@@ -614,6 +614,8 @@ def parse_args(argv=None):
         parser.error(f"engine {error}")
     if not args.listen_host.strip() or not args.player.strip():
         parser.error("listen host and player must be non-empty")
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in args.listen_host):
+        parser.error("listen host must be a single host without whitespace")
     if not 1 <= args.listen_port <= 65535 or min(args.main, args.sub) < 0:
         parser.error("invalid listen port or style ID")
     if not math.isfinite(args.interval) or args.interval <= 0:

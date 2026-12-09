@@ -1,0 +1,74 @@
+# TOML: omit any setting to use its built-in default.
+# PC内だけで使う場面向けのサンプルです（sample-local.ukagaka）。
+# 全担当の待ち受け（各 listen_host と、SSTP・IRCの client_host）を
+# 127.0.0.1 に絞り、この端末の外からは接続できないようにしています。
+# ポート・連携先URL・話者IDなど待ち受け以外の項目は sample-lan.ukagaka と同じです。
+# コードの組み込み既定値は変わりません（既定の待ち受けは 0.0.0.0 です）。
+# 別の端末からも使う場合は sample-lan.ukagaka を使ってください。
+[irc]
+# Forward IRC events to the HUB service.
+use_hub = true
+server = "dh.ircnet.ne.jp"
+port = 6697
+tls = true
+# If nick is omitted, a random one is generated at startup.
+# nick = "uka_hub"
+username = "Ukagaka_HUB"
+realname = "Ukagaka HUB"
+channel = ["#ukagaka-hub"]
+# password_env = "IRC_PASSWORD"
+# SASL is used when sasl_password_env names an environment variable holding the account password.
+# sasl_account = "uka_hub"
+# sasl_password_env = "IRC_SASL_PASSWORD"
+client_host = "127.0.0.1"
+client_port = 16667
+listen_host = "127.0.0.1"
+listen_port = 8091
+hub_url = "http://127.0.0.1:8090"
+hub_timeout = 15
+connect_timeout = 15
+interval = 2
+
+[hub]
+# Forward HUB requests to the SSTP service.
+use_sstp = true
+# Include incoming private IRC messages.
+forward_private = true
+listen_host = "127.0.0.1"
+listen_port = 8090
+sstp_url = "http://127.0.0.1:8092"
+timeout = 10
+
+[sstp]
+# Send scripts to the SSTP target and/or text to the VOICEVOX service.
+use_target = true
+use_voice = true
+listen_host = "127.0.0.1"
+listen_port = 8092
+target_host = "127.0.0.1"
+target_port = 9821
+# Accept SSTP SEND requests from this machine only (no authentication).
+client_host = "127.0.0.1"
+client_port = 9801
+client_timeout = 5
+voice_url = "http://127.0.0.1:8093"
+sender = "UkagakaHub"
+charset = "UTF-8"
+timeout = 5
+
+[voice]
+listen_host = "127.0.0.1"
+listen_port = 8093
+engine = "http://127.0.0.1:50021"
+player = "auto"
+main = 108
+sub = 3
+interval = 1.0
+keep_voice_file = false
+convert_to_mp3 = false
+
+[log]
+# Console level per log: none, error, warn, info, debug, all (log files always record everything)
+server = "warn"
+client = "warn"
+system = "info"

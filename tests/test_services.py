@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import contextlib
+import http.client
 import io
 import importlib.util
 import json
@@ -399,6 +400,31 @@ class ServiceTests(unittest.TestCase):
                     logger.removeHandler(handler)
                     handler.close()
 
+    def test_setup_logging_rotates_channel_logs_by_size(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(web_api, "ROOT", Path(directory)), \
+             patch.object(web_api, "LOG_MAX_BYTES", 200):
+            web_api.setup_logging("svcrot", {"server": "none", "client": "none",
+                                             "system": "none"})
+            try:
+                logger = logging.getLogger("svcrot.system")
+                for index in range(20):
+                    logger.info("rotation probe line %02d %s", index, "x" * 40)
+                for handler in logger.handlers:
+                    handler.flush()
+                log = Path(directory) / "services/svcrot/log/system.log"
+                rotated = Path(str(log) + ".1")
+                self.assertTrue(rotated.is_file())
+                self.assertGreater(rotated.stat().st_size, 0)
+                self.assertTrue(log.is_file())
+                self.assertLessEqual(log.stat().st_size, 200)
+            finally:
+                for channel in web_api.CHANNELS:
+                    channel_logger = logging.getLogger(f"svcrot.{channel}")
+                    for handler in list(channel_logger.handlers):
+                        channel_logger.removeHandler(handler)
+                        handler.close()
+
     def test_web_ui_log_uses_reachable_host_and_actual_port(self):
         logger = logging.getLogger("web-ui-test")
         for address, url in (
@@ -439,6 +465,27 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual((status, response), (202, {"status": "queued"}))
             time.sleep(0.5)
         self.assertIn(f"WARNING:hub.client:Failed to process send.txt: SSTP service 127.0.0.1:{port}:", logs.output[0])
+
+    def test_hub_post_oserror_before_body_is_read_still_replies_500(self):
+        class BadReader:
+            def read(self, size):
+                raise OSError("read failed")
+
+        for path, queue in (("/v1/send", "send.txt"),
+                            ("/v1/events/irc", "events.txt")):
+            with self.subTest(path=path):
+                handler = hub.Handler.__new__(hub.Handler)
+                handler.path = path
+                handler.headers = {"Content-Length": "2"}
+                handler.server = SimpleNamespace(use_sstp=True)
+                handler.rfile = BadReader()
+                replies = []
+                handler.reply = lambda status, body: replies.append((status, body))
+                with patch.object(hub, "report") as report:
+                    handler.do_POST()
+                self.assertEqual(replies, [(500, {"error": "could not write queue"})])
+                self.assertEqual(report.call_args.args[2],
+                                 f"Could not enqueue {queue}")
 
     def test_disabled_hub_retains_files_and_rejects_api(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
@@ -640,6 +687,55 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual((root / "log" / "service.log").read_text(), "log")
                     self.assertEqual((root / "web" / "index.html").read_text(), "index")
 
+    def test_file_write_streams_bodies_larger_than_one_chunk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("web", "api"):
+                (root / name).mkdir()
+            server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
+            server.file_root = root
+            server.file_lock = threading.Lock()
+            self.serve(server)
+            def call(method, path, body=None):
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_address[1], timeout=5)
+                conn.request(method, path, body=body)
+                response = conn.getresponse()
+                data = response.read()
+                status = response.status
+                conn.close()
+                return status, data
+
+            payload = b"x" * 200000 + b"\xff\x00tail"
+            self.assertEqual(call("PUT", "/files/api/big.txt", payload)[0], 200)
+            self.assertEqual((root / "api" / "big.txt").read_bytes(), payload)
+            self.assertEqual(call("POST", "/files/api/big.txt", b"more")[0], 200)
+            self.assertEqual(call("GET", "/files/api/big.txt")[1], payload + b"more")
+            self.assertEqual(json.loads(call("GET", "/files/api/")[1]),
+                             {"files": ["big.txt"]})
+
+    def test_file_write_incomplete_body_leaves_target_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("web", "api"):
+                (root / name).mkdir()
+            (root / "api" / "big.txt").write_bytes(b"original")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
+            server.file_root = root
+            server.file_lock = threading.Lock()
+            self.serve(server)
+            with socket.create_connection(
+                    ("127.0.0.1", server.server_address[1]), timeout=5) as sock:
+                sock.sendall(
+                    b"PUT /files/api/big.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Content-Length: 10\r\nConnection: close\r\n\r\nabc")
+                sock.shutdown(socket.SHUT_WR)
+                response = bytearray()
+                while chunk := sock.recv(4096):
+                    response.extend(chunk)
+            self.assertIn(b" 400 ", bytes(response))
+            self.assertEqual((root / "api" / "big.txt").read_bytes(), b"original")
+
 
 class IRCTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_hub_does_not_enqueue_incoming_or_own_events(self):
@@ -649,6 +745,35 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
         bot.enqueue_event("alice", "#test", "incoming", False)
         bot.enqueue_event("bot", "#test", "own", False, own=True)
         self.assertTrue(bot.events.empty())
+
+    async def test_names_reply_replaces_stale_member_modes(self):
+        args = SimpleNamespace(nick="bot", username="test", use_hub=False,
+                               hub_url="http://127.0.0.1:1", hub_timeout=1)
+        bot = irc.IRC(args)
+        bot.update_state("alice!user@host", "JOIN", ["#test"])
+        bot.update_state("server", "353", ["bot", "=", "#test", "@alice"])
+        key = irc.irc_fold("#test")
+        self.assertEqual(bot.member_modes[key][irc.irc_fold("alice")], {"o"})
+        bot.update_state("server", "353", ["bot", "=", "#test", "alice"])
+        self.assertEqual(bot.member_modes[key][irc.irc_fold("alice")], set())
+
+    async def test_channel_log_sanitizes_windows_invalid_characters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = irc.ChannelLog(Path(directory) / "log")
+            self.assertEqual(log._path("#a:b*c?d").name, "#a_b_c_d.log")
+            log.append("#a:b*c?d", ["hello"])
+            self.assertTrue((Path(directory) / "log" / "#a_b_c_d.log").is_file())
+
+    async def test_channel_log_rotates_by_size(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(irc, "LOG_MAX_BYTES", 40):
+            log = irc.ChannelLog(Path(directory) / "log")
+            for index in range(10):
+                log.append("#test", [f"line {index} xxxxxxxxxx"])
+            current = Path(directory) / "log" / "#test.log"
+            self.assertTrue(Path(str(current) + ".1").is_file())
+            self.assertIn("line 9 xxxxxxxxxx", current.read_text(encoding="utf-8"))
+            self.assertLessEqual(current.stat().st_size, 40)
 
     async def test_channel_log_records_mirc_style_lines(self):
         args = SimpleNamespace(nick="bot", username="test", use_hub=False,

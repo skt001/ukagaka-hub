@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
 """Delete completed WAV and MP3 files from this installation's VOICEVOX directories."""
 
 import argparse

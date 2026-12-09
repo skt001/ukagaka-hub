@@ -34,6 +34,15 @@ delete_voice = load("delete_voice", "delete-voice.py")
 
 
 class HelperTests(unittest.TestCase):
+    def test_helper_scripts_declare_python_311_in_pep723_blocks(self):
+        for file in ("start-engine.py", "voice-sample.py", "delete-voice.py"):
+            with self.subTest(file=file):
+                head = "\n".join(
+                    (ROOT / "helper" / file).read_text(encoding="utf-8").splitlines()[:6])
+                self.assertIn("# /// script", head)
+                self.assertIn('# requires-python = ">=3.11"', head)
+                self.assertIn("# dependencies = []", head)
+
     @unittest.skipIf(os.name == "nt", "requires Linux or WSL")
     def test_linux_launcher_stops_all_services_on_interrupt_or_failure(self):
         for failure in (False, True):
@@ -183,8 +192,8 @@ class HelperTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "requires Windows cmd")
     def test_voice_helper_batch_launchers_choose_runtime_and_report_failure(self):
-        for batch, script in (("voice-sample.bat", "voice-sample.py"),
-                              ("delete-voice.bat", "delete-voice.py")):
+        for batch, script in (("サンプルボイスの生成.bat", "voice-sample.py"),
+                              ("保存されたボイスを削除.bat", "delete-voice.py")):
             for runtime, code in (("uv", 0), ("uv", 7), ("py", 0), ("py", 7)):
                 with self.subTest(batch=batch, runtime=runtime, code=code), \
                      tempfile.TemporaryDirectory() as directory:
@@ -214,7 +223,7 @@ class HelperTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "requires Windows cmd")
     def test_voice_helper_batch_rejects_unavailable_python(self):
-        for batch in ("voice-sample.bat", "delete-voice.bat"):
+        for batch in ("サンプルボイスの生成.bat", "保存されたボイスを削除.bat"):
             with self.subTest(batch=batch), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "helper").mkdir()
