@@ -828,8 +828,8 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.02)
             self.assertTrue(FakeSSTP.messages, "IRC event did not reach SSTP")
             self.assertIn(b"Script: \\1[#test] alice: hello\\e\r\n", FakeSSTP.messages[0])
-            self.assertEqual(upstream_lines[:3], [
-                "NICK bot", "USER test 0 * :test", "JOIN #test",
+            self.assertEqual(upstream_lines[:4], [
+                "CAP LS 302", "NICK bot", "USER test 0 * :test", "JOIN #test",
             ])
         finally:
             upstream_task.cancel()

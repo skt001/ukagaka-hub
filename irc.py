@@ -7,6 +7,7 @@
 
 import argparse
 import asyncio
+import base64
 import json
 import logging
 import math
@@ -29,6 +30,9 @@ LOG = logging.getLogger("irc.system")
 CLIENT = logging.getLogger("irc.client")
 SERVER = logging.getLogger("irc.server")
 LINE_LIMIT = 512
+PING_INTERVAL = 60
+PREFIX_MARKS = (("~", "q"), ("&", "a"), ("@", "o"), ("%", "h"), ("+", "v"))
+PREFIX_LETTERS = frozenset(letter for _, letter in PREFIX_MARKS)
 
 
 def parse_line(line):
@@ -208,12 +212,19 @@ class IRC:
         self.nick = args.nick
         self.upstream = None
         self.registered = False
+        self.registering = False
+        self.away = False
+        self.caps_offered = ""
+        self.own_pending_joins = set()
+        self.own_names = set()
+        self.own_away_pending = False
+        self.own_mode_pending = False
         self.write_lock = asyncio.Lock()
         self.clients = set()
         self.joined = {}
         self.topics = {}
         self.members = {}
-        self.names_in_progress = {}
+        self.member_modes = {}
         self.events = asyncio.Queue(maxsize=256)
         self.chat_log = None
 
@@ -229,12 +240,38 @@ class IRC:
             self.upstream.write(data)
             await self.upstream.drain()
 
+    def sasl_password(self):
+        env = getattr(self.args, "sasl_password_env", None)
+        if not env:
+            return None
+        password = os.environ.get(env)
+        if not password or any(c in password for c in "\r\n\x00"):
+            return None
+        return password
+
+    async def refresh_away(self):
+        if not self.registered:
+            return
+        want = not self.clients
+        if want == self.away:
+            return
+        self.away = want
+        self.own_away_pending = True
+        try:
+            await self.send_upstream("AWAY :No clients connected" if want else "AWAY")
+        except (OSError, ValueError):
+            self.away = not want
+            self.own_away_pending = False
+
     async def send_command(self, line, exclude=None):
         prefix, command, params = parse_line(line)
         if prefix:
             raise ValueError("client prefixes are not allowed")
         if not self.registered:
             raise ConnectionError("IRC is not connected")
+        if exclude is None and command == "MODE" and len(params) == 1 \
+                and irc_fold(params[0]) == irc_fold(self.nick):
+            self.own_mode_pending = True
         await self.send_upstream(line)
         if command == "PRIVMSG" and len(params) >= 2:
             if self.chat_log is not None and is_channel(params[0]) and irc_fold(params[0]) in self.joined:
@@ -303,36 +340,74 @@ class IRC:
             if irc_fold(speaker) == irc_fold(self.nick):
                 self.joined[key] = channel
             self.members.setdefault(key, {})[irc_fold(speaker)] = speaker
+            self.member_modes.setdefault(key, {}).setdefault(irc_fold(speaker), set())
         elif command == "PART" and params:
             key = irc_fold(params[0])
             self.members.get(key, {}).pop(irc_fold(speaker), None)
+            self.member_modes.get(key, {}).pop(irc_fold(speaker), None)
             if irc_fold(speaker) == irc_fold(self.nick):
                 self.joined.pop(key, None)
                 self.members.pop(key, None)
+                self.member_modes.pop(key, None)
                 self.topics.pop(key, None)
         elif command == "KICK" and len(params) >= 2:
             key = irc_fold(params[0])
             self.members.get(key, {}).pop(irc_fold(params[1]), None)
+            self.member_modes.get(key, {}).pop(irc_fold(params[1]), None)
             if irc_fold(params[1]) == irc_fold(self.nick):
                 self.joined.pop(key, None)
                 self.members.pop(key, None)
+                self.member_modes.pop(key, None)
                 self.topics.pop(key, None)
         elif command in ("QUIT", "NICK"):
-            for members in self.members.values():
+            for key, members in self.members.items():
                 old = members.pop(irc_fold(speaker), None)
+                held = self.member_modes.get(key, {}).pop(irc_fold(speaker), None)
                 if old and command == "NICK" and params:
-                    members[irc_fold(params[0])] = params[0]
+                    mark = ""
+                    if held:
+                        mark = next((m for m, letter in PREFIX_MARKS if letter in held), "")
+                    members[irc_fold(params[0])] = mark + params[0]
+                    if held is not None:
+                        self.member_modes.setdefault(key, {})[irc_fold(params[0])] = held
             if command == "NICK" and params and irc_fold(speaker) == irc_fold(self.nick):
                 self.nick = params[0]
+        elif command == "MODE" and len(params) >= 2 and is_channel(params[0]):
+            key = irc_fold(params[0])
+            members = self.members.get(key)
+            if members is not None:
+                modes = self.member_modes.setdefault(key, {})
+                adding = True
+                args = iter(params[2:])
+                for letter in params[1]:
+                    if letter == "+":
+                        adding = True
+                    elif letter == "-":
+                        adding = False
+                    elif letter in PREFIX_LETTERS:
+                        nick = next(args, None)
+                        if nick is None:
+                            break
+                        folded = irc_fold(nick)
+                        if folded in members:
+                            held = modes.setdefault(folded, set())
+                            if adding:
+                                held.add(letter)
+                            else:
+                                held.discard(letter)
+                            mark = next((m for m, mode in PREFIX_MARKS if mode in held), "")
+                            members[folded] = mark + members[folded].lstrip("~&@%+")
+                    elif letter in "beIk" or (letter == "l" and adding):
+                        next(args, None)
         elif command == "353" and len(params) >= 4:
             key = irc_fold(params[2])
-            names = self.names_in_progress.setdefault(key, {})
+            members = self.members.setdefault(key, {})
+            modes = self.member_modes.setdefault(key, {})
             for name in params[3].split():
-                names[irc_fold(name.lstrip("~&@%+"))] = name
-        elif command == "366" and len(params) >= 2:
-            key = irc_fold(params[1])
-            if key in self.names_in_progress:
-                self.members[key] = self.names_in_progress.pop(key)
+                folded = irc_fold(name.lstrip("~&@%+"))
+                members[folded] = name
+                letter = next((mode for mark, mode in PREFIX_MARKS if name.startswith(mark)), None)
+                modes[folded] = {letter} if letter else set()
         elif command == "332" and len(params) >= 3:
             self.topics[irc_fold(params[1])] = params[2]
         elif command == "TOPIC" and len(params) >= 2:
@@ -409,16 +484,88 @@ class IRC:
             return
         if command == "001":
             LOG.info("IRC registered as %s", self.nick)
+            self.own_pending_joins = {irc_fold(channel) for channel in self.args.channel}
             for channel in self.args.channel:
                 await self.send_upstream(f"JOIN {channel}")
+            await self.refresh_away()
             return
         if command == "433" and not self.registered:
             self.nick += "_"
             CLIENT.warning("IRC nickname in use; trying %s", self.nick)
             await self.send_upstream(f"NICK {self.nick}")
             return
+        if command == "PONG":
+            return
+        if command == "CAP":
+            sub = params[1].upper() if len(params) >= 2 else ""
+            caps = params[-1] if params else ""
+            if sub == "LS":
+                self.caps_offered = (self.caps_offered + " " + caps).strip()
+                if not (len(params) >= 3 and params[2] == "*"):
+                    offered = {token.split("=", 1)[0] for token in self.caps_offered.split()}
+                    if "sasl" in offered and self.sasl_password() is not None:
+                        await self.send_upstream("CAP REQ :sasl")
+                    else:
+                        await self.send_upstream("CAP END")
+            elif sub == "ACK":
+                if "sasl" in caps.split():
+                    await self.send_upstream("AUTHENTICATE PLAIN")
+            elif sub == "NAK":
+                await self.send_upstream("CAP END")
+            return
+        if command == "AUTHENTICATE":
+            if params and params[0] == "+":
+                password = self.sasl_password()
+                if password is not None:
+                    account = getattr(self.args, "sasl_account", None) or self.nick
+                    raw = f"{account}\x00{account}\x00{password}".encode("utf-8")
+                    encoded = base64.b64encode(raw).decode("ascii")
+                    while len(encoded) > 400:
+                        await self.send_upstream(f"AUTHENTICATE {encoded[:400]}")
+                        encoded = encoded[400:]
+                    await self.send_upstream(f"AUTHENTICATE {encoded}")
+                    if len(encoded) == 400:
+                        await self.send_upstream("AUTHENTICATE +")
+            return
+        if command in ("900", "901", "902", "903", "904", "905", "906", "907", "908"):
+            if command == "903":
+                LOG.info("SASL authentication succeeded")
+                await self.send_upstream("CAP END")
+            elif command in ("904", "905", "906", "907"):
+                CLIENT.warning("SASL authentication failed: %s", command)
+                await self.send_upstream("CAP END")
+            return
+        if command == "421" and len(params) >= 2 and params[1].upper() == "CAP":
+            return
+        if command in ("002", "003", "004", "005", "010"):
+            return
+        if self.registering and command in ("372", "375", "376", "422"):
+            if command in ("376", "422"):
+                self.registering = False
+            return
         if command.isdigit() and command.startswith(("4", "5")):
             CLIENT.warning("IRC server reported error %s", command)
+        if command == "JOIN" and params:
+            sender = prefix.split("!", 1)[0]
+            key = irc_fold(params[0])
+            if irc_fold(sender) == irc_fold(self.nick) and key in self.own_pending_joins:
+                self.own_pending_joins.discard(key)
+                self.own_names.add(key)
+        if command == "353" and len(params) >= 4 and irc_fold(params[2]) in self.own_names:
+            return
+        if command == "366" and len(params) >= 2 and irc_fold(params[1]) in self.own_names:
+            self.own_names.discard(irc_fold(params[1]))
+            return
+        if command in ("403", "405", "471", "473", "474", "475") and len(params) >= 2 \
+                and irc_fold(params[1]) in self.own_pending_joins:
+            self.own_pending_joins.discard(irc_fold(params[1]))
+            return
+        if command in ("305", "306") and self.own_away_pending:
+            self.own_away_pending = False
+            return
+        if command == "221" and self.own_mode_pending:
+            self.own_mode_pending = False
+            return
         await self.broadcast(line)
         if command == "PRIVMSG" and len(params) >= 2:
             nick = prefix.split("!", 1)[0]
@@ -449,20 +596,32 @@ class IRC:
                             server_hostname=self.args.server if context else None, limit=4096,
                         )
                 self.upstream = writer
+                self.registering = True
+                self.caps_offered = ""
                 self.nick = self.args.nick
                 if self.args.password_env:
                     password = os.environ.get(self.args.password_env)
                     if not password or any(c in password for c in "\r\n\x00"):
                         raise ValueError("IRC password environment variable missing or invalid")
                     await self.send_upstream("PASS :" + password)
+                await self.send_upstream("CAP LS 302")
                 await self.send_upstream("NICK " + self.nick)
                 await self.send_upstream(f"USER {self.args.username} 0 * :{self.args.realname}")
                 LOG.info("Connected to IRC %s:%d", self.args.server, self.args.port)
                 delay = 1
+                ping_sent = False
                 while True:
-                    raw = await reader.readline()
+                    try:
+                        raw = await asyncio.wait_for(reader.readline(), PING_INTERVAL)
+                    except TimeoutError:
+                        if ping_sent:
+                            raise ConnectionError("IRC server not responding")
+                        await self.send_upstream(f"PING :{self.args.server}")
+                        ping_sent = True
+                        continue
                     if not raw:
                         raise ConnectionError("IRC connection closed")
+                    ping_sent = False
                     if not raw.endswith(b"\n") or len(raw) > LINE_LIMIT:
                         raise ValueError("invalid or oversized IRC line")
                     await self.handle_upstream(raw.rstrip(b"\r\n").decode("utf-8", "replace"))
@@ -472,10 +631,16 @@ class IRC:
                 if self.chat_log is not None:
                     self.chat_log.close_all()
                 self.registered = False
+                self.registering = False
+                self.away = False
+                self.own_pending_joins.clear()
+                self.own_names.clear()
+                self.own_away_pending = False
+                self.own_mode_pending = False
                 self.joined.clear()
                 self.members.clear()
+                self.member_modes.clear()
                 self.topics.clear()
-                self.names_in_progress.clear()
                 if self.upstream:
                     if reader is not None and not self.upstream.is_closing():
                         await self.quit_upstream(reader)
@@ -485,7 +650,6 @@ class IRC:
                     except OSError as error:
                         CLIENT.warning("IRC connection close failed: %s", error)
                     self.upstream = None
-                await self.broadcast(f":hub NOTICE {self.nick} :IRC disconnected; reconnecting")
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
 
@@ -536,7 +700,16 @@ class IRC:
                 elif command == "NICK" and not registered:
                     requested_nick = params[0] if params else ""
                 elif command == "USER":
-                    user_seen = True
+                    if registered:
+                        await send(f":hub 462 {self.nick} :You may not reregister")
+                    else:
+                        user_seen = True
+                elif registered and command == "PASS":
+                    await send(f":hub 462 {self.nick} :You may not reregister")
+                elif registered and command == "AUTHENTICATE":
+                    await send(f":hub 904 {self.nick} :SASL authentication failed")
+                elif registered and command in ("SERVICE", "SQUIT"):
+                    await send(f":hub 421 {self.nick} {command} :Unknown command")
                 elif command == "PING":
                     await send(f":hub PONG hub :{params[-1] if params else ''}")
                 elif command == "PONG":
@@ -547,10 +720,13 @@ class IRC:
                     await self.show_channel(writer, self.joined[irc_fold(params[0])])
                 elif registered:
                     if not self.registered:
-                        await send(f":hub NOTICE {self.nick} :Not connected to IRC")
+                        await send(f":hub 451 {self.nick} :You have not registered")
                         continue
                     try:
                         await self.send_command(line, exclude=writer)
+                    except ConnectionError:
+                        await send(f":hub 451 {self.nick} :You have not registered")
+                        continue
                     except (OSError, ValueError) as error:
                         SERVER.warning("IRC client command failed: %s", error)
                         await send(f":hub NOTICE {self.nick} :IRC command failed")
@@ -564,12 +740,14 @@ class IRC:
                     for channel in tuple(self.joined.values()):
                         await self.show_channel(writer, channel)
                     self.clients.add(writer)
-                    if not self.registered:
-                        await send(f":hub NOTICE {self.nick} :Not connected to IRC")
+                    await self.refresh_away()
         except (OSError, ValueError) as error:
             SERVER.warning("IRC client disconnected: %s", error)
         finally:
+            was_client = writer in self.clients
             self.clients.discard(writer)
+            if was_client:
+                await self.refresh_away()
             writer.close()
             try:
                 await writer.wait_closed()
@@ -632,6 +810,8 @@ def parse_args(argv=None):
     parser.add_argument("--realname")
     parser.add_argument("--channel", action="append")
     parser.add_argument("--password-env")
+    parser.add_argument("--sasl-account")
+    parser.add_argument("--sasl-password-env")
     parser.add_argument("--client-host")
     parser.add_argument("--client-port", type=int)
     parser.add_argument("--use-hub", action=argparse.BooleanOptionalAction, default=None)
@@ -647,6 +827,7 @@ def parse_args(argv=None):
         "server": "dh.ircnet.ne.jp", "port": 6697, "tls": True,
         "nick": None, "username": "Ukagaka_HUB", "realname": "Ukagaka HUB",
         "channel": ["#ukagaka-hub"], "password_env": None,
+        "sasl_account": None, "sasl_password_env": None,
         "client_host": "0.0.0.0", "client_port": 16667,
         "use_hub": True, "hub_url": "http://127.0.0.1:8090", "hub_timeout": 15,
         "connect_timeout": 15,
@@ -658,7 +839,7 @@ def parse_args(argv=None):
     section = apply_section(
         parser, args, config, "irc", defaults,
         numeric={"hub_timeout", "connect_timeout", "interval"},
-        types={"nick": str, "username": str, "channel": list, "password_env": str},
+        types={"nick": str, "username": str, "channel": list, "password_env": str, "sasl_account": str, "sasl_password_env": str},
     )
     if "channel" in section and not all(isinstance(item, str) for item in section["channel"]):
         parser.error("[irc].channel must contain only strings")
@@ -685,6 +866,10 @@ def parse_args(argv=None):
             parser.error(f"{name} must be a single token")
     if args.password_env is not None and not args.password_env.strip():
         parser.error("password-env must be a non-empty environment variable name")
+    if args.sasl_password_env is not None and not args.sasl_password_env.strip():
+        parser.error("sasl-password-env must be a non-empty environment variable name")
+    if args.sasl_account is not None and (not args.sasl_account.strip() or any(c in args.sasl_account for c in "\r\n\x00")):
+        parser.error("sasl-account must be a non-empty single line")
     for channel in args.channel:
         if not channel.startswith(("#", "&", "+", "!")) or any(
             c.isspace() or ord(c) < 32 or ord(c) == 127 for c in channel

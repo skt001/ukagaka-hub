@@ -124,6 +124,14 @@ def validate_http_url(value, allow_empty=False):
         raise ValueError("must be a valid HTTP(S) URL") from error
 
 
+class LogFileHandler(logging.FileHandler):
+    """A FileHandler that terminates records with LF on every platform."""
+
+    def _open(self):
+        return open(self.baseFilename, self.mode, encoding=self.encoding,
+                    errors=self.errors, newline="\n")
+
+
 def setup_logging(service, levels):
     """Give each channel its own file under log/ and a console handler at its own level."""
     root = prepare(service)
@@ -135,7 +143,7 @@ def setup_logging(service, levels):
         for handler in list(logger.handlers):
             logger.removeHandler(handler)
             handler.close()
-        file_handler = logging.FileHandler(root / "log" / f"{channel}.log", encoding="utf-8")
+        file_handler = LogFileHandler(root / "log" / f"{channel}.log", encoding="utf-8")
         file_handler.setFormatter(formatter)
         console = logging.StreamHandler()
         console.setFormatter(formatter)
@@ -220,12 +228,17 @@ def report(logger, error, context=None):
     target.log(level, "%s: %s", context, error) if context else target.log(level, "%s", error)
 
 
+def escape_controls(text):
+    """Render control characters visibly, so one record stays on one line."""
+    return text.encode("unicode_escape").decode("ascii")
+
+
 class WebFiles:
     def log_request(self, code="-", size="-"):
         status = int(code) if str(code).isdigit() else 0
         level = logging.ERROR if status >= 500 else logging.WARNING if status >= 400 else logging.INFO
         logging.getLogger(f"{self.service}.server").log(
-            level, "%s:%s - \"%s\" %s %s", *self.client_address[:2], self.requestline, code, size)
+            level, "%s:%s - \"%s\" %s %s", *self.client_address[:2], escape_controls(self.requestline), code, size)
 
     def log_error(self, fmt, *args):
         logging.getLogger(f"{self.service}.server").warning("%s:%s - %s", *self.client_address[:2], fmt % args)

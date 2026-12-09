@@ -23,7 +23,7 @@
       <pre>curl -H 'Content-Type: application/json' -d '{"script":"\\0こんにちは\\e"}' http://127.0.0.1:8092/v1/send</pre>
       <label>スクリプト<textarea id="send-value" rows="3">\0こんにちは\e</textarea></label>
       <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
-      <p>ファイルをポーリングして、有効な送信先に送ります。voice連携が有効な場合は、平文と話者区別をvoice担当に送ります。送信先が両方無効ならAPIは503を返し、ファイルは処理せず保持します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。送信結果は <code>client.log</code> を確認してください。</p>
+      <p>ファイルをポーリングして、有効な送信先に送ります。VOICE連携が有効な場合は、平文と話者区別をVOICE担当に送ります。送信先が両方無効ならAPIは503を返し、ファイルは処理せず保持します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。送信結果は <code>client.log</code> を確認してください。</p>
     </section>
     <section id="files"></section>
     <section><h2>状態</h2><p><a href="/health"><code>GET /health</code></a> — 稼働状態。送信先の稼働は保証しません。</p></section>

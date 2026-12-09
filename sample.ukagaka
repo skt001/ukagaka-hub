@@ -16,6 +16,9 @@ username = "Ukagaka_HUB"
 realname = "Ukagaka HUB"
 channel = ["#ukagaka-hub"]
 # password_env = "IRC_PASSWORD"
+# SASL is used when sasl_password_env names an environment variable holding the account password.
+# sasl_account = "uka_hub"
+# sasl_password_env = "IRC_SASL_PASSWORD"
 client_host = "0.0.0.0"
 client_port = 16667
 listen_host = "0.0.0.0"

@@ -17,7 +17,7 @@ WSLの待ち受け先も確認してください。[sample.ukagaka](../sample.uk
 | HUB HTTP | `[hub] listen_host` / `listen_port` | TCP 8090 |
 | IRC HTTP | `[irc] listen_host` / `listen_port` | TCP 8091 |
 | SSTP HTTP | `[sstp] listen_host` / `listen_port` | TCP 8092 |
-| VOICEVOX HTTP | `[voice] listen_host` / `listen_port` | TCP 8093 |
+| VOICE HTTP | `[voice] listen_host` / `listen_port` | TCP 8093 |
 | SSTP受信口 | `[sstp] client_host` / `client_port` | TCP 9801 |
 | IRCクライアント口 | `[irc] client_port` | TCP 16667 |
 

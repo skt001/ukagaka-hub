@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Independent voice service."""
+"""Independent VOICE service."""
 
 import argparse
 import http.client
