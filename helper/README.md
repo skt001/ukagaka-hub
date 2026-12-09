@@ -4,7 +4,7 @@
 
 WSL 2への外部アクセスは[WSLネットワークガイド](../docs/WSL-network.md)を参照してください。
 
-uvやWindowsのPython Install Managerの導入は[Pythonの準備と起動方法](../docs/Python-setup.md)を参照してください。uvの導入には、WSLでは `helper/uv-install.sh`（公式インストーラーをダウンロードし、確認してから実行します）、Windowsでは `helper/uvインストール.bat`（WinGetで導入します）も使えます。WSLのuvとWindowsのuvは別々に必要です。
+uvやWindowsのPython Install Managerの導入は[Pythonの準備と起動方法](../docs/Python-setup.md)を参照してください。uvの導入には、WSLでは `helper/uv-install.sh`（公式インストーラーをダウンロードし、確認してから実行します）、Windowsでは `helper/windows/uvインストール.bat`（WinGetで導入します）も使えます。WSLのuvとWindowsのuvは別々に必要です。
 
 ## Windowsでまとめて起動
 
@@ -35,6 +35,12 @@ GUI版の `run.exe` の場所は、GUIを起動した状態でタスクマネー
 
 担当用のBATで起動した担当は、BATとは別プロセスです。BATを閉じても全プロセスが停止する保証はありません。使い終わったら各ウィンドウやタスクマネージャーで停止してください。
 
+## 画面を開くBATと全体管理画面
+
+Windows用の補助BAT一式は `helper/windows/` にまとめています。`uvインストール.bat`（uvの導入）、`管理画面を開く.bat`（4担当の管理画面）、`ログ画面を開く.bat`（4担当のログ画面）、`チャットを開く.bat`（IRCのチャット画面）、`全体管理画面を開く.bat`（下記の全体管理画面）です。各担当を起動してからダブルクリックしてください。
+
+`helper/全体管理画面.html` は、4担当の管理画面・ログ画面とチャットを1画面に集めた統合画面です。`helper/windows/全体管理画面を開く.bat` をダブルクリックするか、このHTMLファイルを直接ブラウザで開いてください。既定のポート（HUB 8090・IRC 8091・SSTP 8092・VOICE 8093）で同じPC上に起動した担当を表示します。ポートやホストを変えた場合は、HTML内の `iframe` の `src` を実際のアドレスに書き換えてください。枠が小さい場合は、各BATで個別のタブとして開く方が使いやすいことがあります。
+
 ## 起動済み担当の置き換え
 
 各担当は同じリポジトリ内で重複起動できません。個別起動時は、既存の担当を止めずエラーにします。`uv run hub.py --replace` のように `--replace` を指定すると、同じリポジトリの同じ担当に停止を要求し、終了を待って起動します。30秒以内に停止できなければエラーになります。異なるリポジトリや無関係なポート使用プロセスは停止しません。
@@ -62,7 +68,7 @@ bash helper/link-run.sh
 
 ## 音声サンプル
 
-Windowsでは `サンプルボイスの生成.bat` をダブルクリックして実行できます。ENGINEは先に起動してください。
+Windowsでは `helper/windows/サンプルボイスの生成.bat` をダブルクリックして実行できます。ENGINEは先に起動してください。
 
 ENGINEを起動し、リポジトリ直下から実行します。
 
@@ -79,7 +85,7 @@ ENGINEの話者一覧から、既定では各キャラクターの「ノーマ�
 
 ## 再生済み音声の削除
 
-Windowsでは `保存されたボイスを削除.bat` をダブルクリックして実行できます。削除前の確認に `y` または `yes` を入力すると削除します。
+Windowsでは `helper/windows/保存されたボイスを削除.bat` をダブルクリックして実行できます。削除前の確認に `y` または `yes` を入力すると削除します。
 
 リポジトリ直下から実行します。uvを使わない場合は `python3 helper/delete-voice.py`、Windowsでは `py helper/delete-voice.py` でも実行できます。
 

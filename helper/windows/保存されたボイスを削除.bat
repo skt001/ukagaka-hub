@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0.." || (
+cd /d "%~dp0..\.." || (
     echo Cannot access the repository directory. Use a Windows local drive.
     pause
     exit /b 1

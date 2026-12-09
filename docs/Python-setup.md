@@ -35,7 +35,7 @@ uv --version
 
 ## Windowsにuvを入れる
 
-WindowsのPowerShellまたはCMDで、WinGetを使う例です。補助ツールの `helper/uvインストール.bat` をダブルクリックしても同じ導入ができます。
+WindowsのPowerShellまたはCMDで、WinGetを使う例です。補助ツールの `helper/windows/uvインストール.bat` をダブルクリックしても同じ導入ができます。
 
 ```powershell
 winget install --id=astral-sh.uv -e

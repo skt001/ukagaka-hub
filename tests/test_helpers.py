@@ -198,9 +198,9 @@ class HelperTests(unittest.TestCase):
                 with self.subTest(batch=batch, runtime=runtime, code=code), \
                      tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
-                    (root / "helper").mkdir()
-                    batch_path = root / "helper" / batch
-                    shutil.copy2(ROOT / "helper" / batch, batch_path)
+                    (root / "helper" / "windows").mkdir(parents=True)
+                    batch_path = root / "helper" / "windows" / batch
+                    shutil.copy2(ROOT / "helper" / "windows" / batch, batch_path)
                     (root / "py.cmd").write_text(
                         '@echo off\r\nif "%~1"=="-c" exit /b 0\r\n'
                         'echo py %* > invoked.txt\r\nexit /b %TEST_EXIT%\r\n', encoding="ascii")
@@ -226,9 +226,9 @@ class HelperTests(unittest.TestCase):
         for batch in ("サンプルボイスの生成.bat", "保存されたボイスを削除.bat"):
             with self.subTest(batch=batch), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                (root / "helper").mkdir()
-                batch_path = root / "helper" / batch
-                shutil.copy2(ROOT / "helper" / batch, batch_path)
+                (root / "helper" / "windows").mkdir(parents=True)
+                batch_path = root / "helper" / "windows" / batch
+                shutil.copy2(ROOT / "helper" / "windows" / batch, batch_path)
                 (root / "py.cmd").write_text("@echo off\r\nexit /b 1\r\n", encoding="ascii")
                 env = {**os.environ, "USERPROFILE": str(root),
                        "PATH": str(root) + os.pathsep + str(Path(os.environ["SystemRoot"]) / "System32")}
