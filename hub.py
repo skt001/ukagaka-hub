@@ -10,12 +10,11 @@ import json
 import logging
 import math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from common.instance import service_instance
-from common.web_api import add_log_argument, apply_section, configure_server, enqueue, escape_text, load_config, log_web_ui, peer, report, resolve_log, setup_logging, start_worker, validate_http_url, WebFiles
+from common.web_api import add_log_argument, apply_section, attach_config_info, configure_server, enqueue, escape_text, health_tail, install_sigterm_handler, load_resolved_config, log_config_info, log_web_ui, note_health, peer, queue_pending_lines, report, resolve_log, setup_logging, start_worker, validate_http_url, WebFiles
 
 # Configured peers are contacted directly; environment proxies
 # (http_proxy and friends) must not intercept them.
@@ -69,8 +68,13 @@ def process_event(server, body):
 
 
 def deliver(server, script):
-    with peer("SSTP service", urlsplit(server.sstp_url).netloc, "no response or request failed"):
-        post_json(server.sstp_url + "/v1/send", {"script": script}, server.timeout)
+    try:
+        with peer("SSTP service", urlsplit(server.sstp_url).netloc, "no response or request failed"):
+            post_json(server.sstp_url + "/v1/send", {"script": script}, server.timeout)
+    except Exception as error:
+        note_health(server, False, error)
+        raise
+    note_health(server, True)
 
 
 def start_queues(server):
@@ -87,11 +91,23 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, {"service": "hub", "status": "running"})
+            body = {
+                "service": "hub", "status": "running",
+                "use_sstp": bool(getattr(self.server, "use_sstp", True)),
+                "sstp_url": getattr(self.server, "sstp_url", None),
+                "queues": {
+                    "send.txt": queue_pending_lines(self.server, "send.txt"),
+                    "events.txt": queue_pending_lines(self.server, "events.txt"),
+                },
+            }
+            body.update(health_tail(self.server))
+            self.reply(200, body, cors=True)
         else:
             self.get_web_or_file()
 
     def do_POST(self):
+        if not self.check_write_allowed():
+            return
         if self.path.startswith("/files/"):
             self.write_file("append")
             return
@@ -125,7 +141,7 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replace", action="store_true", help="stop the existing instance from this repository")
-    parser.add_argument("--config", help="TOML configuration file (default: .ukagaka in current directory)")
+    parser.add_argument("--config", help="TOML configuration file (default: .ukagaka in current directory, then ~/.ukagaka)")
     parser.add_argument("--listen-host")
     parser.add_argument("--listen-port", type=int)
     parser.add_argument("--sstp-url")
@@ -142,8 +158,8 @@ def parse_args(argv=None):
         "use_sstp": True, "sstp_url": "http://127.0.0.1:8092", "timeout": 10,
         "forward_private": True,
     }
-    path = Path(args.config if args.config is not None else ".ukagaka")
-    config = load_config(parser, path, args.config is not None)
+    config, chosen, checked = load_resolved_config(parser, args.config)
+    attach_config_info(args, chosen, checked, config)
     apply_section(parser, args, config, "hub", defaults, numeric={"timeout"})
     try:
         validate_http_url(args.sstp_url)
@@ -161,12 +177,14 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    install_sigterm_handler()
     with service_instance("hub", args.replace) as instance:
         run(args, instance)
 
 
 def run(args, instance):
     setup_logging("hub", args.log_levels)
+    log_config_info(LOG, args)
     server = ThreadingHTTPServer((args.listen_host, args.listen_port), Handler)
     configure_server(server, "hub")
     server.sstp_url = args.sstp_url.rstrip("/")

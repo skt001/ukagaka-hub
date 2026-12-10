@@ -5,8 +5,8 @@
 | 方法 | 向いている場合 | 注意点 |
 |---|---|---|
 | WSLのuv（推奨） | WSLでアプリを動かし、Pythonもuvに任せたい | Windowsのuvとは別にインストールする |
-| Windowsのuv（推奨） | Windowsで動かしたい、uv版の一括起動BATを使いたい | WSLのuvとは別にインストールする |
-| WindowsのPython Install Manager（Microsoft Store） | uvを使わず `python` / `py` やPython版BATで実行したい | `py` の既定Pythonが3.11以上であることを確認する |
+| Windowsのuv（推奨） | Windowsで動かしたい、起動BATでuvを使いたい | WSLのuvとは別にインストールする |
+| WindowsのPython Install Manager（Microsoft Store） | uvを使わず `python` / `py` や起動BATで実行したい | `py` の既定Pythonが3.11以上であることを確認する |
 | WSLのシステムPython | すでに3.11以上があり、uvを使いたくない | 古いUbuntuでは標準Pythonが3.11未満の場合がある |
 
 どの方法もアプリ本体は同じです。VOICEVOX ENGINEやSSPは別途必要に応じて準備します。WSLとWindowsでは導入先・コマンド・ネットワークが別です。WSL側で動かす場合の接続は[WSLネットワークガイド](./WSL-network.md)を参照してください。
@@ -53,7 +53,7 @@ uv --version
 winget upgrade --id=astral-sh.uv -e
 ```
 
-WinGetを使えない場合は[uv公式のWindows向けインストーラー](https://docs.astral.sh/uv/getting-started/installation/)も利用できます。Windowsのuv版一括起動BATはこのWindows側のuvを使います。WSLのuvだけでは動きません。
+WinGetを使えない場合は[uv公式のWindows向けインストーラー](https://docs.astral.sh/uv/getting-started/installation/)も利用できます。Windowsの起動BATはuvがあればこのWindows側のuvを使います。WSLのuvだけでは動きません。
 
 ## uvで実行する
 
@@ -77,7 +77,7 @@ uv run --python 3.14 hub.py
 
 `--verbose` の `Using Python ...` で、その実行で選ばれたPythonを確認できます。`--python 3.14` は3.14系を指定する例で、使用可能でなければ通常は取得します。この指定はそのコマンドだけに適用されます。3.11以上を指定してください。新しいPythonがuvで見つからない場合は、uv自体の更新が必要なこともあります。
 
-**Windowsのuv版一括起動BAT**は `uv run python ...` を使います。この形では上記のスクリプト内のPython条件がuvに自動適用されるとは限りません。BATを使う場合も、選ばれるPythonが3.11以上であることを確認してください。確認例は `uv run python --version` です。特定のバージョンで一括起動したい場合は、uv版BATの `uv run python` を `uv run --python 3.14 python` のように変更できます。
+**Windowsの起動BAT**はuvがあれば `uv run python ...` を使い、なければ `py` のPython 3.11以上（起動前に検査）を使います。uv側ではスクリプト内のPEP 723条件により3.11以上が選ばれます。特定のバージョンで一括起動したい場合は、起動BATの `uv run python` を `uv run --python 3.14 python` のように変更できます。
 
 ## WindowsでPython Install Managerを使う
 
@@ -105,7 +105,7 @@ py -3.14 hub.py
 
 導入済みの既定Pythonが3.11以上なら `python hub.py` や `py hub.py` でも実行できます。既定バージョンは環境や設定で変わります。Python Install Managerでは未導入の既定ランタイムが初回実行時に自動導入される場合もあります。**スクリプト内の `requires-python` は直接実行時のバージョン制限としてuvのように処理されないため**、実行するPythonを確認してください。
 
-一括起動には[Python版BAT](../helper/README.md#windowsでまとめて起動)も使えます。Python版BATは `py` の既定Pythonを使い、3.11未満なら起動を中止します。
+一括起動BATはuvが見つからなければ `py` の既定Pythonを使い、3.11未満なら起動を中止します。詳しくは[補助ツール](../helper/README.md#windowsでまとめて起動)を参照してください。
 
 `py` や `python` が見つからない、想定と違うバージョンになる場合は、ターミナルを開き直し、Windowsの「アプリ実行エイリアス」やPATH、既存のPython Launcherとの競合を[公式トラブルシューティング](https://docs.python.org/3/using/windows.html#pymanager-troubleshoot)で確認します。Storeのインストールマネージャー自体の更新とPythonランタイムの更新は別です。ランタイムを更新する場合は `py install --update` を使います。
 

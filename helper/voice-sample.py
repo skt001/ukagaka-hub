@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import tempfile
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -31,6 +32,32 @@ from voice import ENGINE_TIMEOUT, segment_name
 
 # The ENGINE is contacted directly; environment proxies must not intercept it.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+DEFAULT_ENGINE = "http://localhost:50021"
+
+
+def configured_engine(explicit=None):
+    """--engine wins; otherwise [voice] engine from the first .ukagaka found."""
+    if explicit:
+        return explicit.rstrip("/")
+    candidates = [Path(".ukagaka"), ROOT / ".ukagaka"]
+    try:
+        candidates.append(Path.home() / ".ukagaka")
+    except RuntimeError:
+        pass
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            with candidate.open("rb") as file:
+                config = tomllib.load(file)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        value = config.get("voice", {}).get("engine") if isinstance(config, dict) else None
+        if isinstance(value, str) and value.strip():
+            return value.rstrip("/")
+        return DEFAULT_ENGINE
+    return DEFAULT_ENGINE
 
 
 def get_speakers(engine: str) -> list[dict]:
@@ -65,12 +92,14 @@ def main() -> int:
                         default=ROOT / "services" / "voice" / "txt",
                         help="text queue folder to write into "
                              "(default services/voice/txt)")
-    parser.add_argument("--engine", default="http://localhost:50021",
+    parser.add_argument("--engine", default=None,
                         help="VOICEVOX ENGINE base URL "
-                             "(default http://localhost:50021)")
+                             "(default: [voice] engine from .ukagaka, "
+                             "else http://localhost:50021)")
     parser.add_argument("--all-styles", action="store_true",
                         help="one sample per style, not per character")
     args = parser.parse_args()
+    args.engine = configured_engine(args.engine)
 
     out_dir = Path(args.out_dir)
     try:

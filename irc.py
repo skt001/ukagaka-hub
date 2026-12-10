@@ -8,6 +8,7 @@
 import argparse
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import math
@@ -16,6 +17,7 @@ import secrets
 import ssl
 import string
 import threading
+import time
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,7 +26,7 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from common.instance import service_instance
-from common.web_api import add_log_argument, apply_section, configure_server, enqueue, load_config, LOG_BACKUP_COUNT, LOG_MAX_BYTES, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
+from common.web_api import add_log_argument, apply_section, attach_config_info, configure_server, enqueue, health_tail, install_sigterm_handler, load_resolved_config, LOG_BACKUP_COUNT, LOG_MAX_BYTES, log_config_info, log_web_ui, note_health, PeerError, peer, queue_pending_lines, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
 
 # Configured peers are contacted directly; environment proxies
 # (http_proxy and friends) must not intercept them.
@@ -43,6 +45,9 @@ DEFAULT_CHANTYPES = "#&"
 DEFAULT_NICKLEN = 9
 CLIENT_TAG_EXTRA = 8191
 SERVER_TAG_EXTRA = 4096
+DM_PER_PEER_LIMIT = 100
+DM_TOTAL_LIMIT = 500
+AWAY_PENDING_TIMEOUT = 30
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _RFC1459_SPECIAL = str.maketrans("[]\\^", "{}|~")
 _RFC1459_STRICT_SPECIAL = str.maketrans("[]\\", "{}|")
@@ -130,7 +135,17 @@ class ChannelLog:
             "_" if char in '/\\<>:"|?*' or ord(char) < 32 or ord(char) == 127
             else char
             for char in channel)
+        if name != channel:
+            # Sanitizing can merge distinct channels ("#a/b" and "#a_b");
+            # a short hash of the real name keeps their logs apart.
+            # Channels needing no sanitizing keep their historical name,
+            # and pre-existing logs are left where they are.
+            digest = hashlib.sha1(channel.encode("utf-8")).hexdigest()[:8]
+            name = f"{name}-{digest}"
         return self.root / f"{name}.log"
+
+    def log_name(self, channel):
+        return self._path(channel).name
 
     def append(self, channel, lines):
         path = self._path(channel)
@@ -236,11 +251,34 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, {"service": "irc", "status": "running"})
+            bot = getattr(self.server, "bot", None)
+            connected = bool(bot is not None and bot.registered and bot.upstream is not None
+                             and not bot.upstream.is_closing())
+            body = {
+                "service": "irc", "status": "running",
+                "connected": connected,
+                "nick": bot.nick if bot is not None else None,
+                "channels": list(bot.joined.values()) if bot is not None else [],
+                "away_pending": bool(bot is not None and bot.own_away_pending),
+                "queue_pending": {
+                    "command.txt": queue_pending_lines(self.server, "command.txt"),
+                    "events": bot.events.qsize() if bot is not None else 0,
+                },
+            }
+            body.update(health_tail(self.server))
+            self.reply(200, body, cors=True)
+        elif urlsplit(self.path).path == "/v1/state":
+            bot = getattr(self.server, "bot", None)
+            if bot is None:
+                self.reply(503, {"error": "state unavailable"})
+            else:
+                self.reply(200, bot.state_snapshot())
         else:
             self.get_web_or_file()
 
     def do_POST(self):
+        if not self.check_write_allowed():
+            return
         if self.path.startswith("/files/"):
             self.write_file("append")
             return
@@ -301,6 +339,10 @@ class IRC:
         self.own_pending_joins = set()
         self.own_names = set()
         self.own_away_pending = False
+        self.own_away_pending_since = None
+        self.dms = {}
+        self.dm_total = 0
+        self.http_server = None
         self.own_mode_pending = False
         self.write_lock = asyncio.Lock()
         self.clients = set()
@@ -376,6 +418,7 @@ class IRC:
         self.member_modes = new_member_modes
         self.own_pending_joins = {irc_fold(name, new) for name in pending}
         self.own_names = {irc_fold(name, new) for name in names_channels}
+        self.dms = {irc_fold(entry["peer"], new): entry for entry in self.dms.values()}
 
     async def send_upstream(self, line):
         if "\r" in line or "\n" in line or "\x00" in line:
@@ -401,14 +444,86 @@ class IRC:
     async def refresh_away(self):
         if not self.registered:
             return
+        timeout = getattr(self.args, "away_timeout", AWAY_PENDING_TIMEOUT) or AWAY_PENDING_TIMEOUT
+        if self.own_away_pending and self.own_away_pending_since is not None \
+                and time.monotonic() - self.own_away_pending_since > timeout:
+            LOG.warning("305/306 for automatic AWAY did not arrive within %ss; "
+                        "clearing the pending state (AWAY is not resent)", timeout)
+            self.own_away_pending = False
+            self.own_away_pending_since = None
         want = not self.clients
         if want == self.away or self.own_away_pending:
             return
         self.own_away_pending = True
+        self.own_away_pending_since = time.monotonic()
         try:
             await self.send_upstream("AWAY :No clients connected" if want else "AWAY")
         except (OSError, ValueError):
             self.own_away_pending = False
+            self.own_away_pending_since = None
+
+    @staticmethod
+    def _ctcp_action(text):
+        if text.startswith("\x01ACTION ") and text.endswith("\x01") and len(text) >= 9:
+            return text[8:-1]
+        return None
+
+    def record_dm(self, peer, nick, text, own, action=False):
+        """Keep one private message in memory only (never in a file)."""
+        if not peer or not text.strip():
+            return
+        key = self.fold(peer)
+        entry = self.dms.setdefault(key, {"peer": peer, "messages": []})
+        entry["peer"] = peer
+        entry["messages"].append({
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "nick": nick, "text": text, "own": bool(own), "action": bool(action),
+        })
+        self.dm_total += 1
+        while len(entry["messages"]) > DM_PER_PEER_LIMIT:
+            entry["messages"].pop(0)
+            self.dm_total -= 1
+        while self.dm_total > DM_TOTAL_LIMIT:
+            oldest_key = next((k for k, value in self.dms.items() if value["messages"]), None)
+            if oldest_key is None:
+                break
+            self.dms[oldest_key]["messages"].pop(0)
+            self.dm_total -= 1
+            if not self.dms[oldest_key]["messages"]:
+                del self.dms[oldest_key]
+
+    def state_snapshot(self):
+        """Thread-safe copy of the IRC state for GET /v1/state.
+
+        Writers run on the asyncio loop thread; copy each container with
+        list() first so the HTTP thread never walks a changing dict.
+        """
+        connected = bool(self.registered and self.upstream is not None
+                         and not self.upstream.is_closing())
+        pending_names = list(self.own_names)
+        marks = "".join(mark for mark, _ in self.prefix_marks)
+        channels = []
+        for key, name in list(self.joined.items()):
+            members = []
+            for display in list(self.members.get(key, {}).values()):
+                bare = display.lstrip(marks)
+                mark = display[:len(display) - len(bare)] if bare != display else ""
+                members.append({"nick": bare, "mark": mark})
+            channels.append({
+                "name": name,
+                "topic": self.topics.get(key, ""),
+                "names_pending": key in pending_names,
+                "members": members,
+                "log_file": self.chat_log.log_name(name) if self.chat_log is not None else None,
+            })
+        dms = []
+        for entry in list(self.dms.values()):
+            dms.append({
+                "peer": entry["peer"],
+                "messages": [dict(message) for message in list(entry["messages"])],
+            })
+        return {"nick": self.nick, "connected": connected,
+                "channels": channels, "dms": dms}
 
     async def send_command(self, line, exclude=None):
         prefix, command, params = parse_line(line)
@@ -432,6 +547,12 @@ class IRC:
                     self.chat_log.post(channel_name, f"* {self.nick} {text[8:-1]}")
                 elif not text.startswith("\x01"):
                     self.chat_log.post(channel_name, f"<{self.nick}> {text}")
+            if channel_name is None:
+                action = self._ctcp_action(params[1])
+                if action is not None:
+                    self.record_dm(params[0], self.nick, action, True, action=True)
+                elif not params[1].startswith("\x01"):
+                    self.record_dm(params[0], self.nick, params[1], True)
             await self.broadcast(
                 f":{self.nick}!{self.args.username}@hub PRIVMSG {params[0]} :{params[1]}",
                 exclude=exclude,
@@ -485,7 +606,12 @@ class IRC:
                 await asyncio.to_thread(post_event, self.args.hub_url, event,
                                         self.args.hub_timeout)
             except PeerError as error:
+                if self.http_server is not None:
+                    note_health(self.http_server, False, error)
                 report(LOG, error, "Message not retried")
+            else:
+                if self.http_server is not None:
+                    note_health(self.http_server, True)
             finally:
                 self.events.task_done()
 
@@ -841,6 +967,7 @@ class IRC:
             return
         if command in ("305", "306") and self.own_away_pending:
             self.own_away_pending = False
+            self.own_away_pending_since = None
             await self.refresh_away()
             return
         if command == "221" and self.own_mode_pending:
@@ -851,8 +978,15 @@ class IRC:
             nick = prefix.split("!", 1)[0]
             target, text = params[0], params[1]
             channel_name = self._channel_name(target)
-            if nick and not text.startswith("\x01") and self.fold(nick) != self.fold(self.nick):
-                self.enqueue_event(nick, channel_name or target, text, channel_name is None)
+            if nick and self.fold(nick) != self.fold(self.nick):
+                if channel_name is None:
+                    action = self._ctcp_action(text)
+                    if action is not None:
+                        self.record_dm(nick, nick, action, False, action=True)
+                    elif not text.startswith("\x01"):
+                        self.record_dm(nick, nick, text, False)
+                if not text.startswith("\x01"):
+                    self.enqueue_event(nick, channel_name or target, text, channel_name is None)
 
     async def quit_upstream(self, reader):
         try:
@@ -921,6 +1055,7 @@ class IRC:
                 self.own_pending_joins.clear()
                 self.own_names.clear()
                 self.own_away_pending = False
+                self.own_away_pending_since = None
                 self.own_mode_pending = False
                 self.joined.clear()
                 self.members.clear()
@@ -1113,6 +1248,7 @@ class IRC:
             await server.wait_closed()
             raise
         http.bot = self
+        self.http_server = http
         http.loop = asyncio.get_running_loop()
         self.chat_log = ChannelLog(http.file_root / "log")
         queue_stop, queue_thread = start_worker(
@@ -1149,7 +1285,7 @@ class IRC:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replace", action="store_true", help="stop the existing instance from this repository")
-    parser.add_argument("--config", help="TOML configuration file (default: .ukagaka in current directory)")
+    parser.add_argument("--config", help="TOML configuration file (default: .ukagaka in current directory, then ~/.ukagaka)")
     parser.add_argument("--server")
     parser.add_argument("--port", type=int)
     parser.add_argument("--tls", action=argparse.BooleanOptionalAction, default=None)
@@ -1166,6 +1302,7 @@ def parse_args(argv=None):
     parser.add_argument("--hub-url")
     parser.add_argument("--hub-timeout", type=float)
     parser.add_argument("--connect-timeout", type=float, help="IRC connection timeout in seconds")
+    parser.add_argument("--away-timeout", type=float, help="seconds to wait for 305/306 before clearing a pending automatic AWAY")
     parser.add_argument("--interval", type=float, help="seconds between text file IRC messages (default: 2)")
     parser.add_argument("--listen-host")
     parser.add_argument("--listen-port", type=int)
@@ -1179,14 +1316,15 @@ def parse_args(argv=None):
         "client_host": "0.0.0.0", "client_port": 16667,
         "use_hub": True, "hub_url": "http://127.0.0.1:8090", "hub_timeout": 15,
         "connect_timeout": 15,
+        "away_timeout": 30,
         "interval": 2.0,
         "listen_host": "0.0.0.0", "listen_port": 8091,
     }
-    path = Path(args.config if args.config is not None else ".ukagaka")
-    config = load_config(parser, path, args.config is not None)
+    config, chosen, checked = load_resolved_config(parser, args.config)
+    attach_config_info(args, chosen, checked, config)
     section = apply_section(
         parser, args, config, "irc", defaults,
-        numeric={"hub_timeout", "connect_timeout", "interval"},
+        numeric={"hub_timeout", "connect_timeout", "interval", "away_timeout"},
         types={"nick": str, "username": str, "channel": list, "password_env": str, "sasl_account": str, "sasl_password_env": str},
     )
     if "channel" in section and not all(isinstance(item, str) for item in section["channel"]):
@@ -1199,6 +1337,8 @@ def parse_args(argv=None):
         parser.error("hub-timeout must be positive and finite")
     if not math.isfinite(args.connect_timeout) or args.connect_timeout <= 0:
         parser.error("connect-timeout must be positive and finite")
+    if not math.isfinite(args.away_timeout) or args.away_timeout <= 0:
+        parser.error("away-timeout must be positive and finite")
     try:
         validate_http_url(args.hub_url)
     except ValueError as error:
@@ -1229,6 +1369,7 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    install_sigterm_handler()
     with service_instance("irc", args.replace) as instance:
         run(args, instance)
 
@@ -1241,6 +1382,7 @@ def run(args, instance):
         ", ".join(args.channel) if args.channel else "(none)",
     )
     LOG.info("HUB forwarding %s", "enabled" if args.use_hub else "disabled")
+    log_config_info(LOG, args)
     async def run_irc():
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()

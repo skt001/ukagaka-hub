@@ -27,7 +27,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from common.instance import service_instance
-from common.web_api import WebFiles, add_log_argument, apply_section, configure_server, enqueue, load_config, log_web_ui, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url
+from common.web_api import WebFiles, add_log_argument, apply_section, attach_config_info, configure_server, enqueue, install_sigterm_handler, load_resolved_config, log_config_info, log_web_ui, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url
 
 # Configured peers are contacted directly; environment proxies
 # (http_proxy and friends) must not intercept them.
@@ -38,6 +38,10 @@ SERVER = logging.getLogger("voice.server")
 CLIENT = logging.getLogger("voice.client")
 MAX_BODY = 65536
 ENGINE_TIMEOUT = 120
+MAX_ENGINE_RESPONSE = 32 * 1024 * 1024
+PLAYER_TIMEOUT = 600
+JOIN_TIMEOUT = 10
+_invalid_txt_warned = {}
 
 
 class Uuid7:
@@ -107,13 +111,35 @@ def selected_player(player):
     return player
 
 
-def play_one(player, path):
+def play_one(player, path, timeout=None):
     resolved = selected_player(player)
     if player == "auto" and resolved == "winsound":
         import winsound
         winsound.PlaySound(str(path), winsound.SND_FILENAME)
         return 0
-    return subprocess.run([resolved, str(path)]).returncode
+    return subprocess.run([resolved, str(path)],
+                          timeout=PLAYER_TIMEOUT if timeout is None else timeout).returncode
+
+
+def player_found(player):
+    resolved = selected_player(player)
+    if player == "auto" and resolved == "winsound":
+        return True
+    if os.sep in resolved or (os.altsep and os.altsep in resolved):
+        return Path(resolved).is_file()
+    return shutil.which(resolved) is not None
+
+
+def check_speakers(engine, style_ids, timeout=5):
+    """Return (configured IDs missing on the ENGINE, error text or None)."""
+    try:
+        with urlopen(f"{engine}/speakers", timeout=timeout) as response:
+            speakers = json.load(response)
+        found = {style["id"] for speaker in speakers
+                 for style in speaker["styles"] if type(style["id"]) is int}
+    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
+        return None, str(error)
+    return [style for style in style_ids if style not in found], None
 
 
 def free_dest(out_dir, name):
@@ -133,15 +159,21 @@ def parse_text_name(name):
     return uuid, int(model)
 
 
-def synthesize(engine, style_id, text):
+def synthesize(engine, style_id, text, timeout=ENGINE_TIMEOUT,
+               max_bytes=MAX_ENGINE_RESPONSE):
     query = urlencode({"text": text, "speaker": style_id})
     request = Request(f"{engine}/audio_query?{query}", method="POST")
-    with urlopen(request, timeout=ENGINE_TIMEOUT) as response:
-        body = response.read()
+    with urlopen(request, timeout=timeout) as response:
+        body = response.read(max_bytes + 1)
+    if len(body) > max_bytes:
+        raise ValueError(f"ENGINE audio_query response exceeds {max_bytes} bytes")
     request = Request(f"{engine}/synthesis?speaker={style_id}", data=body,
                       headers={"Content-Type": "application/json"}, method="POST")
-    with urlopen(request, timeout=ENGINE_TIMEOUT) as response:
-        return response.read()
+    with urlopen(request, timeout=timeout) as response:
+        audio = response.read(max_bytes + 1)
+    if len(audio) > max_bytes:
+        raise ValueError(f"ENGINE synthesis response exceeds {max_bytes} bytes")
+    return audio
 
 
 def segment_name(name):
@@ -248,7 +280,20 @@ def recover_jobs(txt, wav, mp3, done):
             LOG.warning("Discarded incomplete synthesis work for %s; text will be retried", name)
 
 
-def convert(engine, txt, wav, mp3, done, ffmpeg):
+def convert(engine, txt, wav, mp3, done, ffmpeg, engine_timeout=ENGINE_TIMEOUT):
+    for path in sorted(txt.iterdir()):
+        if not path.is_file() or path.name.startswith(".") \
+                or not path.name.endswith(".txt") or parse_text_name(path.name):
+            continue
+        try:
+            metadata = path.stat()
+            signature = (metadata.st_size, metadata.st_mtime_ns)
+        except OSError:
+            signature = None
+        if _invalid_txt_warned.get(path.name) != signature:
+            _invalid_txt_warned[path.name] = signature
+            LOG.warning("Ignoring text queue file with a non-conforming name: %s "
+                        "(expected <ID>_<speaker ID>.txt)", path.name)
     texts = sorted(path for path in txt.iterdir()
                    if path.is_file() and parse_text_name(path.name))
     for path in texts:
@@ -271,7 +316,7 @@ def convert(engine, txt, wav, mp3, done, ffmpeg):
                         {"text": path.name, "destination": "mp3" if ffmpeg else "done"})
         for name, sentence in zip(staged_names, sentences):
             try:
-                audio = synthesize(engine, model_id, sentence)
+                audio = synthesize(engine, model_id, sentence, timeout=engine_timeout)
             except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
                 target = urlsplit(engine).netloc.rsplit("@", 1)[-1]
                 CLIENT.warning("VOICEVOX %s synthesis failed for %s (style %s): %s; left in %s",
@@ -453,6 +498,10 @@ def play(wav, mp3, done, player, ffmpeg, discard=False):
             SERVER.info("Reading voice queue file %s", path.name)
             try:
                 code = play_one(player, path)
+            except subprocess.TimeoutExpired:
+                CLIENT.error("Playback timed out (%s): %s; left in %s",
+                             player_name, path.name, wav)
+                return False
             except FileNotFoundError:
                 CLIENT.error("Player not found: %s", player_name)
                 return False
@@ -481,14 +530,37 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200 if self.server.speech_thread.is_alive() else 503, {
+            alive = self.server.speech_thread.is_alive()
+
+            def count(directory, predicate):
+                try:
+                    return sum(1 for path in directory.iterdir()
+                               if path.is_file() and predicate(path.name))
+                except OSError:
+                    return 0
+
+            txt_pending = count(self.server.txt, parse_text_name)
+            txt_invalid = count(self.server.txt, lambda name: name.endswith(".txt")
+                                and not name.startswith(".")
+                                and parse_text_name(name) is None)
+            wav_pending = count(self.server.wav, lambda name: name.endswith(".wav")
+                                and not name.startswith("."))
+            self.reply(200 if alive else 503, {
                 "service": "voice",
-                "status": "running" if self.server.speech_thread.is_alive() else "worker stopped",
-            })
+                "status": "running" if alive else "worker stopped",
+                "worker": "running" if alive else "stopped",
+                "engine": getattr(self.server, "engine", None),
+                "player": getattr(self.server, "player", None),
+                "txt_pending": txt_pending,
+                "txt_invalid": txt_invalid,
+                "wav_pending": wav_pending,
+            }, cors=True)
         else:
             self.get_web_or_file()
 
     def do_POST(self):
+        if not self.check_write_allowed():
+            return
         if self.path.startswith("/files/"):
             self.write_file("append")
             return
@@ -520,15 +592,19 @@ def validate_body(body):
         raise ValueError("expected an object containing text and scope")
     if not isinstance(body["text"], str) or not body["text"].strip():
         raise ValueError("text must be a non-empty string")
-    if type(body["scope"]) is not int or body["scope"] not in (0, 1):
-        raise ValueError("scope must be 0 or 1")
+    # 0 and 1 keep their historical main/sub alias meaning; any larger
+    # value is a VOICEVOX style ID used directly.
+    if type(body["scope"]) is not int or body["scope"] < 0:
+        raise ValueError("scope must be a non-negative integer style ID (0=main, 1=sub)")
 
 
 def process_send(server, body):
     validate_body(body)
     if not server.speech_thread.is_alive():
         raise RuntimeError("speech worker stopped; text not queued")
-    style = server.main_style if body["scope"] == 0 else server.sub_style
+    style = (server.main_style if body["scope"] == 0
+             else server.sub_style if body["scope"] == 1
+             else body["scope"])
     name = f"{server.names.next()}_{style}.txt"
     temporary = server.txt / f".tmp-{name}"
     temporary.write_text(body["text"], encoding="utf-8")
@@ -569,6 +645,8 @@ def ffmpeg_encoder():
 
 
 def speech_loop(server, stop):
+    global PLAYER_TIMEOUT
+    PLAYER_TIMEOUT = getattr(server, "player_timeout", PLAYER_TIMEOUT)
     try:
         ffmpeg = ffmpeg_encoder() if server.convert_to_mp3 else None
         discard = not server.keep_voice_file and not server.convert_to_mp3
@@ -579,7 +657,8 @@ def speech_loop(server, stop):
         for manifest in sorted(server.mp3.glob(".*.segments.json")):
             archive_voice(manifest.name[1:-len(".segments.json")], server.wav, server.mp3, ffmpeg)
         while not stop.is_set():
-            if not convert(server.engine, server.txt, server.wav, server.mp3, server.done, ffmpeg):
+            if not convert(server.engine, server.txt, server.wav, server.mp3, server.done, ffmpeg,
+                           engine_timeout=getattr(server, "engine_timeout", ENGINE_TIMEOUT)):
                 LOG.error("Speech worker stopped after conversion failure")
                 return
             if not play(server.wav, server.mp3, server.done, server.player, ffmpeg, discard):
@@ -593,7 +672,7 @@ def speech_loop(server, stop):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replace", action="store_true", help="stop the existing instance from this repository")
-    parser.add_argument("--config")
+    parser.add_argument("--config", help="TOML configuration file (default: .ukagaka in current directory, then ~/.ukagaka)")
     parser.add_argument("--listen-host")
     parser.add_argument("--listen-port", type=int)
     parser.add_argument("--engine")
@@ -601,6 +680,8 @@ def parse_args(argv=None):
     parser.add_argument("--main", type=int)
     parser.add_argument("--sub", type=int)
     parser.add_argument("--interval", type=float)
+    parser.add_argument("--player-timeout", type=float, help="playback timeout in seconds")
+    parser.add_argument("--engine-timeout", type=float, help="ENGINE request timeout in seconds")
     parser.add_argument("--keep-voice-file", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--convert-to-mp3", action=argparse.BooleanOptionalAction, default=None)
     add_log_argument(parser)
@@ -608,10 +689,12 @@ def parse_args(argv=None):
     defaults = {"listen_host": "0.0.0.0", "listen_port": 8093,
                 "engine": "http://127.0.0.1:50021", "player": "auto",
                 "main": 108, "sub": 3, "interval": 1.0,
+                "player_timeout": 600, "engine_timeout": 120,
                 "keep_voice_file": False, "convert_to_mp3": False}
-    path = Path(args.config if args.config is not None else ".ukagaka")
-    config = load_config(parser, path, args.config is not None)
-    apply_section(parser, args, config, "voice", defaults, numeric={"interval"})
+    config, chosen, checked = load_resolved_config(parser, args.config)
+    attach_config_info(args, chosen, checked, config)
+    apply_section(parser, args, config, "voice", defaults,
+                  numeric={"interval", "player_timeout", "engine_timeout"})
     try:
         validate_http_url(args.engine)
     except ValueError as error:
@@ -626,18 +709,37 @@ def parse_args(argv=None):
         parser.error("invalid listen port or style ID")
     if not math.isfinite(args.interval) or args.interval <= 0:
         parser.error("interval must be positive and finite")
+    if not math.isfinite(args.player_timeout) or args.player_timeout <= 0 \
+            or not math.isfinite(args.engine_timeout) or args.engine_timeout <= 0:
+        parser.error("player_timeout and engine_timeout must be positive and finite")
     args.log_levels = resolve_log(parser, args, config)
     return args
 
 
 def main():
     args = parse_args()
+    install_sigterm_handler()
     with service_instance("voice", args.replace) as instance:
         run(args, instance)
 
 
 def run(args, instance):
     setup_logging("voice", args.log_levels)
+    log_config_info(LOG, args)
+    if not player_found(args.player):
+        CLIENT.warning("Player executable not found: %s "
+                       "(player takes a single executable name or path, "
+                       "without arguments; playback will fail until fixed)", args.player)
+    missing, probe_error = check_speakers(
+        args.engine.rstrip("/"), [args.main, args.sub],
+        timeout=min(getattr(args, "engine_timeout", 120), 5))
+    if probe_error is not None:
+        CLIENT.warning("Could not check speaker IDs on ENGINE %s: %s; continuing",
+                       args.engine, probe_error)
+    elif missing:
+        CLIENT.warning("Configured speaker IDs not found on ENGINE %s: %s; "
+                       "synthesis with those styles will fail",
+                       args.engine, ", ".join(str(style) for style in missing))
     server = ThreadingHTTPServer((args.listen_host, args.listen_port), Handler)
     configure_server(server, "voice")
     for name in ("txt", "wav", "mp3", "done"):
@@ -645,12 +747,15 @@ def run(args, instance):
         path.mkdir(parents=True, exist_ok=True)
         setattr(server, name, path)
     server.engine = args.engine.rstrip("/")
+    server.player_timeout = getattr(args, "player_timeout", PLAYER_TIMEOUT)
+    server.engine_timeout = getattr(args, "engine_timeout", ENGINE_TIMEOUT)
     server.player, server.interval = args.player, args.interval
     server.keep_voice_file, server.convert_to_mp3 = args.keep_voice_file, args.convert_to_mp3
     server.main_style, server.sub_style = args.main, args.sub
     server.names = Uuid7()
     speech_stop = threading.Event()
-    server.speech_thread = threading.Thread(target=speech_loop, args=(server, speech_stop))
+    server.speech_thread = threading.Thread(target=speech_loop, args=(server, speech_stop),
+                                            daemon=True)
     server.speech_thread.start()
     stop, worker = start_queues(server)
     text_stop, text_worker = start_text_worker(
@@ -666,11 +771,17 @@ def run(args, instance):
     finally:
         server.server_close()
         text_stop.set()
-        text_worker.join()
+        text_worker.join(timeout=JOIN_TIMEOUT)
+        if text_worker.is_alive():
+            LOG.warning("Text worker did not stop within %ss; shutting down anyway", JOIN_TIMEOUT)
         stop.set()
-        worker.join()
+        worker.join(timeout=JOIN_TIMEOUT)
+        if worker.is_alive():
+            LOG.warning("Queue worker did not stop within %ss; shutting down anyway", JOIN_TIMEOUT)
         speech_stop.set()
-        server.speech_thread.join()
+        server.speech_thread.join(timeout=JOIN_TIMEOUT)
+        if server.speech_thread.is_alive():
+            LOG.warning("Speech worker did not stop within %ss; shutting down anyway", JOIN_TIMEOUT)
 
 
 if __name__ == "__main__":

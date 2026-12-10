@@ -36,6 +36,26 @@ def try_lock(file):
     return True
 
 
+def send_stop(port, token):
+    with socket.create_connection(("127.0.0.1", port), timeout=1) as peer:
+        peer.settimeout(1)
+        peer.sendall((token + "\n").encode("ascii"))
+        with peer.makefile("rb") as response:
+            reply = response.readline(16)
+    if reply != b"stopping\n":
+        raise OSError("instance did not acknowledge stop request")
+
+
+def request_stop(directory):
+    """Ask the instance recorded in directory/.instance.json to stop."""
+    data = json.loads((Path(directory) / ".instance.json").read_text(encoding="utf-8"))
+    port, token = data["port"], data["token"]
+    if type(port) is not int or not 1 <= port <= 65535 \
+            or not isinstance(token, str) or len(token) != 64:
+        raise ValueError("invalid instance metadata")
+    send_stop(port, token)
+
+
 class ServiceInstance:
     def __init__(self, service, replace):
         self.service = service
@@ -81,13 +101,7 @@ class ServiceInstance:
                         not isinstance(token, str) or len(token) != 64:
                     raise ValueError("invalid instance metadata")
                 if token != requested:
-                    with socket.create_connection(("127.0.0.1", port), timeout=1) as peer:
-                        peer.settimeout(1)
-                        peer.sendall((token + "\n").encode("ascii"))
-                        with peer.makefile("rb") as response:
-                            reply = response.readline(16)
-                        if reply != b"stopping\n":
-                            raise OSError("instance did not acknowledge stop request")
+                    send_stop(port, token)
                     requested = token
                     last_error = None
                     print(f"Stopping existing {self.service}.", flush=True)

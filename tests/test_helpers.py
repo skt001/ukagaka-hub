@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -31,11 +32,15 @@ def load(name, file):
 sample = load("voice_sample", "voice-sample.py")
 engine = load("start_engine", "start-engine.py")
 delete_voice = load("delete_voice", "delete-voice.py")
+check = load("check", "check.py")
+open_pages = load("open_pages", "open-pages.py")
+stop_services = load("stop_services", "stop-services.py")
 
 
 class HelperTests(unittest.TestCase):
     def test_helper_scripts_declare_python_311_in_pep723_blocks(self):
-        for file in ("start-engine.py", "voice-sample.py", "delete-voice.py"):
+        for file in ("start-engine.py", "voice-sample.py", "delete-voice.py",
+                     "check.py", "stop-services.py", "open-pages.py"):
             with self.subTest(file=file):
                 head = "\n".join(
                     (ROOT / "helper" / file).read_text(encoding="utf-8").splitlines()[:6])
@@ -245,11 +250,14 @@ class HelperTests(unittest.TestCase):
         for batch in batches:
             with self.subTest(batch=batch), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                (root / "helper" / "python").mkdir(parents=True)
-                batch_path = root / "helper" / "python" / "start.bat"
-                shutil.copy2(ROOT / "helper" / "python" / batch, batch_path)
+                (root / "helper" / "windows").mkdir(parents=True)
+                batch_path = root / "helper" / "windows" / "start.bat"
+                shutil.copy2(ROOT / "helper" / "windows" / batch, batch_path)
                 (root / "py.cmd").write_text("@echo off\r\nexit /b 1\r\n", encoding="ascii")
-                env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                # PATH without uv so the unified BAT takes the py branch.
+                env = {**os.environ,
+                       "PATH": str(root) + os.pathsep
+                       + str(Path(os.environ["SystemRoot"]) / "System32"),
                        "PYTHON": "should-not-be-used"}
                 result = subprocess.run(
                     ["cmd.exe", "/c", str(batch_path)],
@@ -263,10 +271,10 @@ class HelperTests(unittest.TestCase):
     def test_single_window_python_batch_launches_all_services(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "helper" / "python").mkdir(parents=True)
+            (root / "helper" / "windows").mkdir(parents=True)
             name = "単一Windowで開く.bat"
-            batch_path = root / "helper" / "python" / "start.bat"
-            shutil.copy2(ROOT / "helper" / "python" / name, batch_path)
+            batch_path = root / "helper" / "windows" / "start.bat"
+            shutil.copy2(ROOT / "helper" / "windows" / name, batch_path)
             (root / "py.cmd").write_text(
                 f'@echo off\r\n"{sys.executable}" %*\r\n', encoding="utf-8"
             )
@@ -276,7 +284,9 @@ class HelperTests(unittest.TestCase):
                     f"from pathlib import Path\nPath('{service}.started').touch()\n",
                     encoding="utf-8",
                 )
-            env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"]}
+            env = {**os.environ,
+                   "PATH": str(root) + os.pathsep
+                   + str(Path(os.environ["SystemRoot"]) / "System32")}
             result = subprocess.run(
                 ["cmd.exe", "/c", str(batch_path)],
                 cwd=root, env=env, input="\n", capture_output=True, text=True, timeout=15,
@@ -500,6 +510,123 @@ class HelperTests(unittest.TestCase):
                      contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(engine.main(["--check"]), code)
             start.assert_not_called()
+
+    def test_helpers_read_engine_from_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".ukagaka").write_text(
+                '[voice]\nengine = "http://example.test:50099"\n', encoding="utf-8")
+            with patch.object(sample, "ROOT", root):
+                self.assertEqual(sample.configured_engine(None),
+                                 "http://example.test:50099")
+                self.assertEqual(sample.configured_engine("http://other.test:1/"),
+                                 "http://other.test:1")
+            with patch.object(engine, "ROOT", root):
+                self.assertEqual(engine.configured_engine(None),
+                                 "http://example.test:50099")
+
+    def test_open_pages_uses_config_ports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "c.ukagaka"
+            config.write_text(
+                '[hub]\nlisten_host = "0.0.0.0"\nlisten_port = 9999\n'
+                '[irc]\nlisten_host = "localhost"\nlisten_port = 9998\n',
+                encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(
+                    open_pages.main(["--kind", "admin", "--config", str(config)]), 0)
+            lines = output.getvalue().splitlines()
+            self.assertEqual(lines[0], "http://127.0.0.1:9999/")
+            self.assertEqual(lines[1], "http://localhost:9998/")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(
+                    open_pages.main(["--kind", "chat", "--config", str(config)]), 0)
+            self.assertEqual(output.getvalue().strip(), "http://localhost:9998/chat.html")
+
+    def test_check_reports_reachable_and_unreachable(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.endswith("/version"):
+                    body = b'"v-test"'
+                else:
+                    body = b'{"service":"hub","status":"running"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            fake_port = server.server_address[1]
+            with tempfile.TemporaryDirectory() as directory:
+                config = Path(directory) / "c.ukagaka"
+                config.write_text(
+                    f'[hub]\nlisten_host = "127.0.0.1"\nlisten_port = {fake_port}\n'
+                    '[voice]\nengine = "http://127.0.0.1:1"\n',
+                    encoding="utf-8")
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = check.main(["--config", str(config), "--timeout", "1"])
+                self.assertEqual(code, 1)
+                text = output.getvalue()
+                self.assertIn("HUB", text)
+                self.assertIn("running", text)
+                self.assertIn("ENGINE", text)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_stop_one_uses_instance_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(stop_services.stop_one("hub", root), "not-running")
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            service_dir = root / "services" / "hub"
+            service_dir.mkdir(parents=True)
+            token = "x" * 64
+            (service_dir / ".instance.json").write_text(
+                json.dumps({"port": port, "token": token}), encoding="utf-8")
+
+            def accept():
+                conn, _ = listener.accept()
+                with conn:
+                    self.assertEqual(conn.recv(128).decode().strip(), token)
+                    conn.sendall(b"stopping\n")
+
+            thread = threading.Thread(target=accept, daemon=True)
+            thread.start()
+            try:
+                self.assertEqual(stop_services.stop_one("hub", root), "stopping")
+            finally:
+                thread.join(timeout=5)
+                listener.close()
+
+    def test_delete_voice_lists_residual_files_without_deleting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "services" / "voice"
+            for name in ("txt", "wav", "mp3", "done"):
+                (base / name).mkdir(parents=True)
+            (base / "txt" / "memo.txt").write_text("memo", encoding="utf-8")
+            (base / "txt" / "abc_3.txt").write_text("wait", encoding="utf-8")
+            (base / "wav" / "abc_3_000001.wav").write_bytes(b"wav")
+            residual = {path.name: reason for path, reason
+                        in delete_voice.residual_files(base / "done", base / "mp3")}
+            self.assertIn("規格外", residual["memo.txt"])
+            self.assertIn("合成待ち", residual["abc_3.txt"])
+            self.assertIn("再生待ち", residual["abc_3_000001.wav"])
+            self.assertTrue((base / "txt" / "memo.txt").exists())
 
     def test_link_run_places_link_in_repo_even_from_other_directory(self):
         with tempfile.TemporaryDirectory() as directory:

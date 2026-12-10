@@ -8,25 +8,27 @@
   <script src="/_ui.js" defer></script>
 </head>
 <body data-service="voice">
-  <header><h1>VOICE 管理画面</h1><p>APIリファレンスとファイル操作</p><p>対応ボイス: VOICEVOX（VOICEVOX ENGINE に接続します）</p></header>
+  <header><h1>VOICE 管理画面 <span data-listen-port></span></h1><p>APIリファレンスとファイル操作</p><p>対応ボイス: VOICEVOX（VOICEVOX ENGINE に接続します）</p><p>推奨: 下のAPI送信 · <a href="#plain">平文投入（互換・制限環境用）は下部</a></p></header>
   <main>
     <section>
-      <h2>平文を読み上げる</h2>
-      <p><code>api/text.d/</code> に平文のファイルを置き、話者0で受付します。ファイル名の順に処理し、終わったファイルから削除します。</p>
+      <h2>テキストを読み上げる</h2>
+      <p><code>POST /v1/send</code> が正経路です。<code>api/send.txt</code> へのJSON追記は互換のための副経路です。202は受付を示し、合成・再生を保証しません。<code>scope</code> は0（メイン）・1（サブ）のほか、2以上はVOICEVOXスタイルIDを直接指定できます。</p>
+      <pre>{"text":"こんにちは","scope":0}</pre>
+      <label>テキスト<textarea id="send-value" rows="3">こんにちは</textarea></label>
+      <label>話者<select id="voice-scope"><option value="0">0（メイン）</option><option value="1">1（サブ）</option></select></label>
+      <label>スタイルIDを直接指定（空欄なら上の選択、2以上はそのID）<input id="voice-scope-id" type="number" min="0" placeholder="例: 42"></label>
+      <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
+    </section>
+    <hr class="sep">
+    <section id="plain" class="legacy">
+      <h2>平文ファイルを投入する（互換・制限環境用）</h2>
+      <p>通常の送信は上のAPIを使います。こちらは制限された環境や互換のために残しています。画面からの投入はHTTPで <code>api/text.d/</code> にファイルを作ります。フォルダへのファイル配置でも同じワーカーが処理します。<code>api/text.d/</code> に平文のファイルを置き、話者0で受付します。ファイル名の順に処理し、終わったファイルから削除します。</p>
       <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
       <button id="plain-send">平文ファイルを投入</button><pre id="plain-result" aria-live="polite"></pre>
       <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
     </section>
-    <section>
-      <h2>テキストを読み上げる</h2>
-      <p><code>POST /v1/send</code> または <code>api/send.txt</code> にJSONを追記します。202は受付を示し、合成・再生を保証しません。</p>
-      <pre>{"text":"こんにちは","scope":0}</pre>
-      <label>テキスト<textarea id="send-value" rows="3">こんにちは</textarea></label>
-      <label>話者<select id="voice-scope"><option value="0">0（メイン）</option><option value="1">1（サブ）</option></select></label>
-      <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
-    </section>
     <section id="files"></section>
-    <section><h2>状態</h2><p><a href="/health"><code>GET /health</code></a> — 音声ワーカーの状態。</p></section>
+    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 音声ワーカーの状態と、合成待ち・再生待ちの件数を含みます。</p></section>
   </main>
 </body>
 </html>

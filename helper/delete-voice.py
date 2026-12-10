@@ -14,10 +14,51 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from voice import manifest_path, segment_name
+from voice import manifest_path, parse_text_name, segment_name
 
 DONE_DIR = ROOT / "services" / "voice" / "done"
 MP3_DIR = ROOT / "services" / "voice" / "mp3"
+
+
+def residual_files(done_dir, mp3_dir):
+    """Failed or unprocessed voice files, shown for information only."""
+    voice_dir = Path(done_dir).parent
+    result = []
+
+    def regular_files(directory, suffix):
+        try:
+            with os.scandir(directory) as entries:
+                paths = []
+                for entry in entries:
+                    if not entry.name.endswith(suffix):
+                        continue
+                    path = Path(entry.path)
+                    try:
+                        if stat.S_ISREG(path.stat(follow_symlinks=False).st_mode):
+                            paths.append(path)
+                    except OSError:
+                        continue
+                return sorted(paths, key=lambda path: path.name)
+        except OSError:
+            return []
+
+    for path in regular_files(voice_dir / "txt", ".txt"):
+        if parse_text_name(path.name):
+            result.append((path, "合成待ち（未処理）"))
+        else:
+            result.append((path, "ファイル名が規格外で処理されません"
+                                 "（<ID>_<話者ID>.txt 形式が必要）"))
+    for path in regular_files(voice_dir / "wav", ".wav"):
+        segment = segment_name(path.name)
+        stem = segment[0] if segment else None
+        if stem and (os.path.lexists(manifest_path(mp3_dir, stem))
+                     or os.path.lexists(manifest_path(done_dir, stem))):
+            result.append((path, "再生済みですがグループ処理が残っています"))
+        else:
+            result.append((path, "再生待ち（未再生）"))
+    for path in regular_files(mp3_dir, ".wav"):
+        result.append((path, "アーカイブ前のWAV（処理中グループ）"))
+    return result
 
 
 def pending(path):
@@ -54,6 +95,17 @@ def main():
     total = sum(metadata.st_size for _, metadata in files)
     print(f"Directories: {DONE_DIR}, {MP3_DIR}")
     print(f"Played audio files: {len(files)} ({total} bytes)")
+    try:
+        residual = residual_files(DONE_DIR, MP3_DIR)
+    except OSError as error:
+        print(f"Cannot list unprocessed voice files: {error}", file=sys.stderr)
+        residual = []
+    if residual:
+        print(f"Unprocessed or failed files left in place (display only): {len(residual)}")
+        for path, reason in residual[:20]:
+            print(f"  {path.parent.name}/{path.name}: {reason}")
+        if len(residual) > 20:
+            print(f"  ... and {len(residual) - 20} more")
     if not files:
         return 0
     try:

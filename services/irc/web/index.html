@@ -8,29 +8,30 @@
   <script src="/_ui.js" defer></script>
 </head>
 <body data-service="irc">
-  <header><h1>IRC 管理画面</h1><p>APIリファレンスとファイル操作</p></header>
+  <header><h1>IRC 管理画面 <span data-listen-port></span></h1><p>APIリファレンスとファイル操作</p><p>推奨: 下のAPI送信 · <a href="#plain">平文投入（互換・制限環境用）は下部</a></p></header>
   <main>
     <section>
       <h2>チャット</h2>
-      <p><a href="/chat.html">チャット画面</a> — チャンネルログを見ながら発言できます。</p>
-    </section>
-    <section>
-      <h2>平文を発言する</h2>
-      <p><code>api/text.d/</code> に平文のファイルを置きます。ファイル名の順に処理し、終わったファイルから削除します。行ごとに起動時に最初に指定したチャンネルへ送ります。空行は無視し、各行は既定で2秒間隔で <code>api/command.txt</code> に追加します。実際の送信間隔は保証されません。</p>
-      <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
-      <button id="plain-send">平文ファイルを投入</button><pre id="plain-result" aria-live="polite"></pre>
-      <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
+      <p><a href="/chat.html">チャット画面</a> — チャンネルログを見ながら発言できます。トピック・メンバー・DMも見られます。</p>
     </section>
     <section>
       <h2>IRCコマンドを送る</h2>
-      <p><code>POST /v1/command</code> — 接続中のIRCサーバーへ1行送信します。プレフィックスと改行は使えません。発言も送信できます。</p>
+      <p><code>POST /v1/command</code> — 接続中のIRCサーバーへ1行送信します。プレフィックスと改行は使えません。発言も送信できます。DMへの返信もこのAPIで <code>PRIVMSG 相手ニック :本文</code> と送ります。</p>
       <pre>curl -H 'Content-Type: application/json' -d '{"line":"PRIVMSG #channel :hello"}' http://127.0.0.1:8091/v1/command</pre>
       <label>IRCコマンド<input id="send-value" placeholder="PRIVMSG #channel :hello"></label>
       <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
       <p>成功は送信を意味し、サーバーによる受理を保証しません。切断中は失敗し、再送しません。</p>
     </section>
+    <hr class="sep">
+    <section id="plain" class="legacy">
+      <h2>平文ファイルを投入する（互換・制限環境用）</h2>
+      <p>通常の送信は上のAPIを使います。こちらは制限された環境や互換のために残しています。画面からの投入はHTTPで <code>api/text.d/</code> にファイルを作ります。フォルダへのファイル配置でも同じワーカーが処理します。ファイル名の順に処理し、終わったファイルから削除します。行ごとに、起動時に最初に指定したチャンネルへ送ります。空行は無視し、各行は既定で2秒間隔で <code>api/command.txt</code> に追加します。実際の送信間隔は保証されません。</p>
+      <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
+      <button id="plain-send">平文ファイルを投入</button><pre id="plain-result" aria-live="polite"></pre>
+      <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
+    </section>
     <section id="files"></section>
-    <section><h2>状態</h2><p><a href="/health"><code>GET /health</code></a> — 担当の稼働状態。IRC接続状態は保証しません。</p></section>
+    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 担当の稼働状態、上流接続、参加チャンネル、キューの滞留を含みます。</p></section>
   </main>
 </body>
 </html>

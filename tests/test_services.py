@@ -18,7 +18,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+
+# Tests talk to loopback services directly; environment proxies must not intercept.
+urlopen = build_opener(ProxyHandler({})).open
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -797,9 +800,108 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
     async def test_channel_log_sanitizes_windows_invalid_characters(self):
         with tempfile.TemporaryDirectory() as directory:
             log = irc.ChannelLog(Path(directory) / "log")
-            self.assertEqual(log._path("#a:b*c?d").name, "#a_b_c_d.log")
+            name = log._path("#a:b*c?d").name
+            self.assertRegex(name, r"^#a_b_c_d-[0-9a-f]{8}\.log$")
+            self.assertNotEqual(name, log._path("#a_b_c_d").name)
+            self.assertEqual(log._path("#plain").name, "#plain.log")
             log.append("#a:b*c?d", ["hello"])
-            self.assertTrue((Path(directory) / "log" / "#a_b_c_d.log").is_file())
+            self.assertTrue((Path(directory) / "log" / name).is_file())
+
+    async def test_state_snapshot_and_dm_memory(self):
+        args = SimpleNamespace(nick="bot", username="test", use_hub=False,
+                               hub_url="http://127.0.0.1:1", hub_timeout=1,
+                               channel=[], away_timeout=30)
+        bot = irc.IRC(args)
+        bot.registered = True
+        sent = []
+
+        async def send_upstream(line):
+            sent.append(line)
+        bot.send_upstream = send_upstream
+        with tempfile.TemporaryDirectory() as directory:
+            bot.chat_log = irc.ChannelLog(Path(directory) / "log")
+            await bot.handle_upstream(":bot!test@hub JOIN :#test")
+            await bot.handle_upstream(":server 353 bot = #test :@alice bob")
+            await bot.handle_upstream(":server 366 bot #test :End of /NAMES list.")
+            await bot.handle_upstream(":server 332 bot #test :welcome topic")
+            await bot.handle_upstream(":alice!alice@host PRIVMSG bot :hello dm")
+            await bot.handle_upstream(":alice!alice@host PRIVMSG bot :\x01ACTION waves\x01")
+            await bot.send_command("PRIVMSG alice :own dm")
+            await bot.send_command("PRIVMSG #test :channel text")
+            state = bot.state_snapshot()
+        self.assertEqual(state["nick"], "bot")
+        self.assertEqual(state["channels"][0]["topic"], "welcome topic")
+        self.assertFalse(state["channels"][0]["names_pending"])
+        members = {(m["nick"], m["mark"]) for m in state["channels"][0]["members"]}
+        self.assertEqual(members, {("alice", "@"), ("bob", ""), ("bot", "")})
+        self.assertEqual(state["channels"][0]["log_file"], "#test.log")
+        self.assertEqual(len(state["dms"]), 1)
+        messages = state["dms"][0]["messages"]
+        self.assertEqual([(m["nick"], m["own"], m["action"]) for m in messages],
+                         [("alice", False, False), ("alice", False, True), ("bot", True, False)])
+        for index in range(105):
+            bot.record_dm("carol", "carol", f"msg {index}", False)
+        carol = bot.state_snapshot()["dms"][-1]
+        self.assertEqual(len(carol["messages"]), 100)
+        self.assertEqual(carol["messages"][0]["text"], "msg 5")
+
+    async def test_away_pending_expires_after_timeout(self):
+        args = SimpleNamespace(nick="bot", username="test", use_hub=False,
+                               hub_url="http://127.0.0.1:1", hub_timeout=1,
+                               channel=[], away_timeout=30)
+        bot = irc.IRC(args)
+        bot.registered = True
+        sent = []
+
+        async def send_upstream(line):
+            sent.append(line)
+        bot.send_upstream = send_upstream
+        bot.own_away_pending = True
+        bot.own_away_pending_since = irc.time.monotonic() - 1000
+        await bot.refresh_away()
+        self.assertEqual(sent, ["AWAY :No clients connected"])
+        self.assertTrue(bot.own_away_pending)
+
+    def test_select_log_keyword_search_includes_continuations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "x.log"
+            path.write_text(
+                "2026-01-01 00:00:00,000 INFO first record\n"
+                "continuation with needle here\n"
+                "2026-01-01 00:00:01,000 WARNING other record\n"
+                "2026-01-01 00:00:02,000 INFO needle in header\n",
+                encoding="utf-8")
+            found = web_api.select_log(path, None, None, "needle").decode()
+            self.assertIn("first record", found)
+            self.assertIn("continuation with needle", found)
+            self.assertIn("needle in header", found)
+            self.assertNotIn("other record", found)
+            levelled = web_api.select_log(path, 1, "warn", "record").decode()
+            self.assertIn("other record", levelled)
+            self.assertNotIn("first record", levelled)
+            tail_lines = web_api.select_log(path, 2, None).decode()
+            self.assertEqual(len(tail_lines.rstrip("\n").splitlines()), 2)
+
+    def test_browser_write_guard(self):
+        def guard(headers):
+            handler = hub.Handler.__new__(hub.Handler)
+            handler.headers = headers
+            replied = []
+            handler.reply = lambda status, body, cors=False: replied.append(status)
+            return handler.check_write_allowed(), replied
+
+        self.assertEqual(guard({}), (True, []))
+        self.assertEqual(guard({"Origin": "http://127.0.0.1:8090",
+                                "Host": "127.0.0.1:8090",
+                                "X-Ukagaka-Request": "1"}), (True, []))
+        self.assertEqual(guard({"Origin": "http://evil.example",
+                                "Host": "127.0.0.1:8090",
+                                "X-Ukagaka-Request": "1"}), (False, [403]))
+        self.assertEqual(guard({"Origin": "http://rebind.example:8090",
+                                "Host": "rebind.example:8090",
+                                "X-Ukagaka-Request": "1"}), (False, [403]))
+        self.assertEqual(guard({"Origin": "http://127.0.0.1:8090",
+                                "Host": "127.0.0.1:8090"}), (False, [403]))
 
     async def test_channel_log_rotates_by_size(self):
         with tempfile.TemporaryDirectory() as directory, \

@@ -8,25 +8,26 @@
   <script src="/_ui.js" defer></script>
 </head>
 <body data-service="sstp">
-  <header><h1>SSTP 管理画面</h1><p>APIリファレンスとファイル操作</p></header>
+  <header><h1>SSTP 管理画面 <span data-listen-port></span></h1><p>APIリファレンスとファイル操作</p><p>推奨: 下のAPI送信 · <a href="#plain">平文投入（互換・制限環境用）は下部</a></p></header>
   <main>
     <section>
-      <h2>平文を送る</h2>
-      <p><code>api/text.d/</code> に平文のファイルを置きます。ファイル名の順に処理し、終わったファイルから削除します。全体をエスケープし、改行を <code>\n</code> に変換して <code>\0</code> と <code>\e</code> で囲み、<code>api/send.txt</code> に追加します。</p>
-      <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
-      <button id="plain-send">平文ファイルを投入</button><pre id="plain-result" aria-live="polite"></pre>
-      <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
-    </section>
-    <section>
       <h2>さくらスクリプトを送る</h2>
-      <p><code>POST /v1/send</code> — <code>api/send.txt</code> にJSONを1行追記します。下のファイル操作で同じJSONを改行付きで追記しても同じ処理になります。スクリプトには制御文字や実際の改行を使えません。</p>
+      <p><code>POST /v1/send</code> — <code>api/send.txt</code> にJSONを1行追記します。通常の送信はこのAPIが正経路です。下のファイル操作で同じJSONを改行付きで追記しても同じキューに入りますが、こちらは互換のための副経路です。スクリプトには制御文字や実際の改行を使えません。話者の切り替えは <code>\0</code> / <code>\1</code> のほか、VOICE連携では <code>\h[スタイルID]</code> で任意の話者を直指定できます。</p>
       <pre>curl -H 'Content-Type: application/json' -d '{"script":"\\0こんにちは\\e"}' http://127.0.0.1:8092/v1/send</pre>
       <label>スクリプト<textarea id="send-value" rows="3">\0こんにちは\e</textarea></label>
       <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
       <p>ファイルをポーリングして、有効な送信先に送ります。VOICE連携が有効な場合は、平文と話者区別をVOICE担当に送ります。送信先が両方無効ならAPIは503を返し、ファイルは処理せず保持します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。送信結果は <code>client.log</code> を確認してください。</p>
     </section>
+    <hr class="sep">
+    <section id="plain" class="legacy">
+      <h2>平文ファイルを投入する（互換・制限環境用）</h2>
+      <p>通常の送信は上のAPIを使います。こちらは制限された環境や互換のために残しています。画面からの投入はHTTPで <code>api/text.d/</code> にファイルを作ります。フォルダへのファイル配置でも同じワーカーが処理します。ファイル名の順に処理し、終わったファイルから削除します。全体をエスケープし、改行を <code>\n</code> に変換して <code>\0</code> と <code>\e</code> で囲み、<code>api/send.txt</code> に追加します。</p>
+      <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
+      <button id="plain-send">平文ファイルを投入</button><pre id="plain-result" aria-live="polite"></pre>
+      <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
+    </section>
     <section id="files"></section>
-    <section><h2>状態</h2><p><a href="/health"><code>GET /health</code></a> — 稼働状態。送信先の稼働は保証しません。</p></section>
+    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 稼働状態と配送キューの滞留・破棄を含みます。送信先の稼働は保証しません。</p></section>
   </main>
 </body>
 </html>

@@ -8,7 +8,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+
+# Tests talk to loopback services directly; environment proxies must not intercept.
+urlopen = build_opener(ProxyHandler({})).open
 
 
 ROOT = Path(__file__).resolve().parents[1]

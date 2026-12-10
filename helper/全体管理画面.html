@@ -8,12 +8,14 @@
     4担当（HUB・IRC・SSTP・VOICE）の管理画面・ログ画面とチャットを1画面に集めた統合画面です。
     ファイルを直接ブラウザで開いて使います。担当は先に起動しておいてください。
     参照先は既定の待受（HUB 8090 / IRC 8091 / SSTP 8092 / VOICE 8093）です。
-    ポートやホストを変えた場合は、下の iframe の src を実際のアドレスに合わせて書き換えてください。
+    ポートやホストを変えた場合は、このHTMLを編集せずURLクエリで上書きできます。
+    例: 全体管理画面.html?host=127.0.0.1&hub=8090&irc=8091&sstp=8092&voice=8093
+    hub / irc / sstp / voice には各担当のポート番号を指定します。
+    各枠の担当が止まっている場合は、枠の上に「担当が起動していません」と表示されます。
   -->
   <style>
-    * {
-      box-sizing: border-box;
-    }
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
 
     body {
       margin: 0;
@@ -21,7 +23,8 @@
       display: grid;
       grid-template-rows: auto 1fr 1fr 2fr;
       gap: 4px;
-      background: #222;
+      background: Canvas;
+      color: CanvasText;
       overflow: hidden;
       font-family: sans-serif;
     }
@@ -32,25 +35,12 @@
       gap: 1em;
       flex-wrap: wrap;
       padding: 6px 10px;
-      color: #fff;
-      background: #333;
+      background: #8882;
     }
 
-    header h1 {
-      margin: 0;
-      font-size: 1rem;
-    }
-
-    header p {
-      margin: 0;
-      font-size: 0.8rem;
-      color: #ccc;
-    }
-
-    header nav a {
-      color: #9cf;
-      font-size: 0.8rem;
-    }
+    header h1 { font-size: 1rem; margin: 0; }
+    header p { font-size: 0.8rem; margin: 0; opacity: .8; }
+    header nav a { font-size: 0.8rem; }
 
     section {
       display: grid;
@@ -59,13 +49,30 @@
       min-width: 0;
     }
 
-    .management,
-    .logs {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+    .management, .logs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .chat { grid-template-columns: 1fr; }
+
+    @media (max-width: 900px) {
+      .management, .logs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
 
-    .chat {
-      grid-template-columns: 1fr;
+    .frame {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .badge {
+      position: absolute;
+      inset: 0;
+      margin: 0;
+      display: grid;
+      place-items: center;
+      padding: 1rem;
+      text-align: center;
+      background: #8883;
+      font-size: 0.9rem;
+      pointer-events: none;
     }
 
     iframe {
@@ -82,32 +89,67 @@
 
   <header>
     <h1>全体管理画面</h1>
-    <p>上段：各担当の管理画面　中段：ログ表示　下段：チャット。担当が起動していない枠は空白になります。</p>
+    <p>上段：各担当の管理画面　中段：ログ表示　下段：チャット。担当が起動していない枠にはその旨を表示します。ポートはURLクエリ（<code>?hub=8090&amp;irc=8091</code> など）で変えられます。</p>
     <nav>
-      <a href="http://127.0.0.1:8090/" target="_blank" rel="noopener">HUB</a>
-      <a href="http://127.0.0.1:8091/" target="_blank" rel="noopener">IRC</a>
-      <a href="http://127.0.0.1:8092/" target="_blank" rel="noopener">SSTP</a>
-      <a href="http://127.0.0.1:8093/" target="_blank" rel="noopener">VOICE</a>
+      <a data-service="hub" href="http://127.0.0.1:8090/" target="_blank" rel="noopener">HUB</a>
+      <a data-service="irc" href="http://127.0.0.1:8091/" target="_blank" rel="noopener">IRC</a>
+      <a data-service="sstp" href="http://127.0.0.1:8092/" target="_blank" rel="noopener">SSTP</a>
+      <a data-service="voice" href="http://127.0.0.1:8093/" target="_blank" rel="noopener">VOICE</a>
     </nav>
   </header>
 
   <section class="management">
-    <iframe src="http://127.0.0.1:8090/" title="HUB管理画面">HUB管理画面を表示できません。HUB担当が起動しているか確認してください。</iframe>
-    <iframe src="http://127.0.0.1:8091/" title="IRC管理画面">IRC管理画面を表示できません。IRC担当が起動しているか確認してください。</iframe>
-    <iframe src="http://127.0.0.1:8092/" title="SSTP管理画面">SSTP管理画面を表示できません。SSTP担当が起動しているか確認してください。</iframe>
-    <iframe src="http://127.0.0.1:8093/" title="VOICE管理画面">VOICE管理画面を表示できません。VOICE担当が起動しているか確認してください。</iframe>
+    <div class="frame" data-service="hub" data-path="/"><iframe src="http://127.0.0.1:8090/" title="HUB管理画面">HUB管理画面を表示できません。HUB担当が起動しているか確認してください。</iframe><p class="badge" hidden>担当が起動していません</p></div>
+    <div class="frame" data-service="irc" data-path="/"><iframe src="http://127.0.0.1:8091/" title="IRC管理画面">IRC管理画面を表示できません。IRC担当が起動しているか確認してください。</iframe><p class="badge" hidden>担当が起動していません</p></div>
+    <div class="frame" data-service="sstp" data-path="/"><iframe src="http://127.0.0.1:8092/" title="SSTP管理画面">SSTP管理画面を表示できません。SSTP担当が起動しているか確認してください。</iframe><p class="badge" hidden>担当が起動していません</p></div>
+    <div class="frame" data-service="voice" data-path="/"><iframe src="http://127.0.0.1:8093/" title="VOICE管理画面">VOICE管理画面を表示できません。VOICE担当が起動しているか確認してください。</iframe><p class="badge" hidden>担当が起動していません</p></div>
   </section>
 
   <section class="logs">
-    <iframe src="http://127.0.0.1:8090/log.html" title="HUBログ表示">HUBのログを表示できません。HUB担当が起動しているか確認してください。</iframe>
-    <iframe src="http://127.0.0.1:8091/log.html" title="IRCログ表示">IRCのログを表示できません。IRC担当が起動しているか確認してください。</iframe>
-    <iframe src="http://127.0.0.1:8092/log.html" title="SSTPログ表示">SSTPのログを表示できません。SSTP担当が起動しているか確認してください。</iframe>
-    <iframe src="http://127.0.0.1:8093/log.html" title="VOICEログ表示">VOICEのログを表示できません。VOICE担当が起動しているか確認してください。</iframe>
+    <div class="frame" data-service="hub" data-path="/log.html"><iframe src="http://127.0.0.1:8090/log.html" title="HUBログ表示">HUBのログを表示できません。HUB担当が起動しているか確認してください。</iframe><p class="badge" hidden>担当が起動していません</p></div>
+    <div class="frame" data-service="irc" data-path="/log.html"><iframe src="http://127.0.0.1:8091/log.html" title="IRCログ表示">IRCのログを表示できません。IRC担当が起動しているか確認してください。</iframe><p class="badge" hidden>担当が起動していません</p></div>
+    <div class="frame" data-service="sstp" data-path="/log.html"><iframe src="http://127.0.0.1:8092/log.html" title="SSTPログ表示">SSTPのログを表示できません。SSTP担当が起動しているか確認してください。</iframe><p class="badge" hidden>担当が起動していません</p></div>
+    <div class="frame" data-service="voice" data-path="/log.html"><iframe src="http://127.0.0.1:8093/log.html" title="VOICEログ表示">VOICEのログを表示できません。VOICE担当が起動しているか確認してください。</iframe><p class="badge" hidden>担当が起動していません</p></div>
   </section>
 
   <section class="chat">
-    <iframe src="http://127.0.0.1:8091/chat.html" title="チャット">チャットを表示できません。IRC担当が起動しているか確認してください。</iframe>
+    <div class="frame" data-service="irc" data-path="/chat.html"><iframe src="http://127.0.0.1:8091/chat.html" title="チャット">チャットを表示できません。IRC担当が起動しているか確認してください。</iframe><p class="badge" hidden>担当が起動していません</p></div>
   </section>
 
+  <script>
+    const defaults = {host: "127.0.0.1", hub: 8090, irc: 8091, sstp: 8092, voice: 8093};
+    const query = new URLSearchParams(location.search);
+    const services = ["hub", "irc", "sstp", "voice"];
+    const hostParam = query.get("host") || defaults.host;
+    const host = /^[A-Za-z0-9.\-]+$/.test(hostParam) ? hostParam : defaults.host;
+    const ports = {};
+    for (const service of services) {
+      const port = Number(query.get(service));
+      ports[service] = Number.isInteger(port) && port >= 1 && port <= 65535
+        ? port : defaults[service];
+    }
+    const base = service => `http://${host}:${ports[service]}`;
+    for (const frame of document.querySelectorAll(".frame")) {
+      frame.querySelector("iframe").src = base(frame.dataset.service) + frame.dataset.path;
+    }
+    for (const link of document.querySelectorAll("nav a[data-service]")) {
+      link.href = base(link.dataset.service) + "/";
+    }
+    async function pollHealth() {
+      for (const service of services) {
+        let ok = false;
+        try {
+          const response = await fetch(`${base(service)}/health`);
+          const body = await response.json().catch(() => ({}));
+          ok = response.ok && body.status === "running";
+        } catch { ok = false; }
+        for (const frame of document.querySelectorAll(`.frame[data-service="${service}"]`)) {
+          frame.querySelector(".badge").hidden = ok;
+        }
+      }
+    }
+    pollHealth();
+    setInterval(pollHealth, 5000);
+  </script>
 </body>
 </html>

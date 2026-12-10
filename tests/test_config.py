@@ -34,6 +34,14 @@ class ConfigTests(unittest.TestCase):
         os.chdir(self.directory.name)
         self.addCleanup(os.chdir, previous)
         self.path = Path(".ukagaka")
+        # Point the home candidates at an empty directory so a real
+        # ~/.ukagaka on the test machine cannot leak into these tests.
+        self.home = Path(self.directory.name) / "home"
+        self.home.mkdir()
+        env = patch.dict(os.environ, {"HOME": str(self.home),
+                                      "USERPROFILE": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_unconfigured_irc_uses_guided_defaults(self):
         args = irc.parse_args([])
@@ -237,6 +245,25 @@ timeout = 4.5
         Path("other.ukagaka").write_text("[hub]\n", encoding="utf-8")
         self.assertEqual(hub.parse_args(["--config", "other.ukagaka"]).listen_port, 8090)
 
+    def test_home_config_is_fallback_and_current_directory_wins(self):
+        home_path = self.home / ".ukagaka"
+        home_path.write_text("[hub]\nlisten_port = 9100\n", encoding="utf-8")
+        args = hub.parse_args([])
+        self.assertEqual(args.listen_port, 9100)
+        self.assertEqual(Path(args.config_path), home_path)
+        self.assertEqual(len(args.config_checked), 2)
+        self.path.write_text("[hub]\nlisten_port = 9101\n", encoding="utf-8")
+        self.assertEqual(hub.parse_args([]).listen_port, 9101)
+
+    def test_explicit_missing_and_invalid_local_config_do_not_fall_back(self):
+        (self.home / ".ukagaka").write_text("[hub]\nlisten_port = 9100\n",
+                                            encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hub.parse_args(["--config", "missing.ukagaka"])
+        self.path.write_text("[hub\n", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hub.parse_args([])
+
     def test_sample_configs_differ_only_in_listen_hosts_and_load_for_every_service(self):
         listen_keys = {"listen_host", "client_host"}
         samples = {}
@@ -270,7 +297,9 @@ timeout = 4.5
                     if hasattr(args, "client_host"):
                         self.assertEqual(args.client_host, host)
                     parsed[name] = {key: value for key, value in vars(args).items()
-                                    if key not in listen_keys | {"nick", "config"}}
+                                    if key not in listen_keys
+                                    | {"nick", "config", "config_path",
+                                       "config_checked", "config_sections"}}
                 self.assertEqual(parsed["sample-local.ukagaka"],
                                  parsed["sample-lan.ukagaka"])
 

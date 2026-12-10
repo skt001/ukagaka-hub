@@ -28,7 +28,19 @@
           </select>
         </label>
         <label>末尾の行数<input id="log-tail" type="number" min="1" value="200"></label>
+        <label>キーワード検索<input id="log-q" type="search" placeholder="語句で絞る"></label>
         <button id="log-fetch">取得</button>
+        <button id="log-full">全体を表示</button>
+        <button id="log-copy">コピー</button>
+        <button id="log-download">ダウンロード</button>
+        <label><input id="log-auto" type="checkbox"> 自動更新</label>
+        <label>間隔
+          <select id="log-interval">
+            <option value="3" selected>3秒</option>
+            <option value="5">5秒</option>
+            <option value="10">10秒</option>
+          </select>
+        </label>
       </div>
       <p id="log-url"></p>
       <div id="log-lines" aria-live="polite"></div>

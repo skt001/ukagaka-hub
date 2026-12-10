@@ -1,5 +1,6 @@
 """Shared HTTP file and static-page handling for the independent services."""
 
+import ipaddress
 import json
 import logging
 import logging.handlers
@@ -7,10 +8,12 @@ import mimetypes
 import os
 import re
 import shutil
+import signal
 import tempfile
 import threading
 import time
 import tomllib
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
@@ -33,6 +36,13 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 LOG_MAX_BYTES = 1024 * 1024
 LOG_BACKUP_COUNT = 3
 LOG_HEADER = re.compile(rb"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (DEBUG|INFO|WARNING|ERROR|CRITICAL) ")
+# Idle timeout for one accepted HTTP connection (per socket operation, not
+# a total request deadline). The IRC local client endpoint is not HTTP and
+# stays exempt: an idle local client connection is a normal state there.
+REQUEST_TIMEOUT = 30
+# Custom header the bundled pages send on writes; a cross-site simple
+# request cannot set it without a preflight the services never approve.
+WRITE_HEADER = "X-Ukagaka-Request"
 # Pages and assets shared by every service (served from the script directory).
 SHARED = {
     "/_ui.js": "web_ui.js", "/_ui.css": "web_ui.css",
@@ -91,6 +101,83 @@ def load_config(parser, path, explicit=False):
     if unknown:
         parser.error(f"unknown configuration section: {sorted(unknown)[0]}")
     return config
+
+
+def config_candidates(explicit=None):
+    """Configuration locations in priority order: --config, ./.ukagaka, ~/.ukagaka."""
+    if explicit is not None:
+        return [Path(explicit)]
+    candidates = [Path(".ukagaka")]
+    try:
+        home = Path.home()
+    except RuntimeError:
+        home = None
+    if home is not None:
+        candidates.append(home / ".ukagaka")
+    return candidates
+
+
+def resolve_config(explicit=None):
+    """Return (chosen path or None, every candidate checked).
+
+    Only existence falls through to the next candidate: a chosen file that
+    cannot be read or parsed is an error in load_config, never a reason to
+    silently use the home configuration instead.
+    """
+    candidates = config_candidates(explicit)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate, candidates
+    return None, candidates
+
+
+def load_resolved_config(parser, explicit=None):
+    """Load the first existing candidate; return (config, chosen, checked)."""
+    if explicit is not None:
+        path = Path(explicit)
+        return load_config(parser, path, True), path, [path]
+    chosen, checked = resolve_config()
+    if chosen is None:
+        return {}, None, checked
+    return load_config(parser, chosen), chosen, checked
+
+
+def attach_config_info(args, chosen, checked, config):
+    """Remember the resolution on args for the startup log line."""
+    args.config_path = str(chosen) if chosen is not None else None
+    args.config_checked = [str(place) for place in checked]
+    args.config_sections = config_summary(config)
+    return config
+
+
+def config_summary(config):
+    return {name: len(table) for name, table in sorted(config.items())
+            if isinstance(table, dict)}
+
+
+def log_config_info(logger, args):
+    """Log which configuration file was read and where else was checked."""
+    chosen = getattr(args, "config_path", None)
+    checked = getattr(args, "config_checked", None) or []
+    sections = getattr(args, "config_sections", None) or {}
+    places = ", ".join(str(Path(place).resolve()) for place in checked) or "(none)"
+    if chosen:
+        detail = ", ".join(f"{name}={count}" for name, count in sections.items())
+        logger.info("Read configuration file %s (sections/items: %s; checked: %s)",
+                    Path(chosen).resolve(), detail or "none", places)
+    else:
+        logger.info("No configuration file found (checked: %s); "
+                    "starting with built-in defaults", places)
+
+
+def install_sigterm_handler():
+    """Make SIGTERM take the same shutdown path as Ctrl+C (KeyboardInterrupt)."""
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+    try:
+        signal.signal(signal.SIGTERM, handler)
+    except (OSError, ValueError):
+        pass
 
 
 def apply_section(parser, args, config, name, defaults, numeric=(), types=None):
@@ -187,25 +274,51 @@ def reverse_lines(path):
             yield carry
 
 
-def select_log(path, tail, level):
-    """Return the last `tail` lines, or records at `level` or above, as bytes."""
-    picked, record, count = [], [], 0
-    threshold = None if level is None else LEVELS[level]
-    for line in reverse_lines(path):
-        if threshold is None:
+def select_log(path, tail, level, q=None):
+    """Return log records matching the filters, as bytes.
+
+    Without `level` or `q`, `tail` counts lines (the historical behaviour).
+    With either filter, `tail` counts matching records; a record is its
+    header line plus any continuation lines, and it matches `q` when any
+    of its lines contains the keyword.
+    """
+    if q is None and level is None:
+        picked = []
+        for line in reverse_lines(path):
             picked.append(line)
-            count += 1
-        else:
-            record.append(line)
-            match = LOG_HEADER.match(line)
-            if not match:
-                continue
-            if getattr(logging, match.group(1).decode()) >= threshold:
-                picked.extend(record)
-                count += 1
+            if tail is not None and len(picked) >= tail:
+                break
+        picked.reverse()
+        return b"\n".join(picked) + (b"\n" if picked else b"")
+    threshold = None if level is None else LEVELS[level]
+    needle = None if q is None else q.encode("utf-8")
+    picked, record, count = [], [], 0
+
+    def flush(record):
+        nonlocal count
+        if not record:
+            return
+        header = record[-1]
+        match = LOG_HEADER.match(header)
+        if match is not None and threshold is not None \
+                and getattr(logging, match.group(1).decode()) < threshold:
+            return
+        if match is None and threshold is not None:
+            return
+        if needle is not None and not any(needle in line for line in record):
+            return
+        picked.extend(record)
+        count += 1
+
+    for line in reverse_lines(path):
+        record.append(line)
+        if LOG_HEADER.match(line):
+            flush(record)
             record = []
-        if tail is not None and count >= tail:
-            break
+            if tail is not None and count >= tail:
+                break
+    else:
+        flush(record)
     picked.reverse()
     return b"\n".join(picked) + (b"\n" if picked else b"")
 
@@ -248,6 +361,40 @@ def escape_controls(text):
     return text.encode("unicode_escape").decode("ascii")
 
 
+def note_health(server, ok, error=None):
+    """Remember the latest peer-delivery outcome for /health."""
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if ok:
+        server.health_last_ok = stamp
+    else:
+        server.health_last_error = stamp
+        server.health_last_error_text = str(error) if error is not None else None
+
+
+def health_tail(server):
+    return {
+        "last_success_at": getattr(server, "health_last_ok", None),
+        "last_failure_at": getattr(server, "health_last_error", None),
+        "last_failure": getattr(server, "health_last_error_text", None),
+    }
+
+
+def queue_pending_lines(server, name):
+    """Count complete (newline-terminated) lines waiting in a queue file."""
+    try:
+        path = queue_path(server, name)
+    except (OSError, AttributeError):
+        return 0
+    total = 0
+    try:
+        with path.open("rb") as file:
+            while chunk := file.read(65536):
+                total += chunk.count(b"\n")
+    except OSError:
+        return 0
+    return total
+
+
 class WebFiles:
     def log_request(self, code="-", size="-"):
         status = int(code) if str(code).isdigit() else 0
@@ -270,9 +417,45 @@ class WebFiles:
             raise ValueError("path outside directory")
         return path
 
-    def reply(self, status, body):
+    def setup(self):
+        super().setup()
+        try:
+            self.request.settimeout(REQUEST_TIMEOUT)
+        except OSError:
+            pass
+
+    def check_write_allowed(self):
+        """Reject browser writes that did not come from this service's pages.
+
+        Requests without an Origin header are non-browser clients (curl,
+        other services, tests) and are allowed. Browser requests must be
+        same-origin, addressed to a loopback name or IP literal (which a
+        DNS-rebinding name is not), and carry the custom header only the
+        bundled pages send.
+        """
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True
+        host = self.headers.get("Host", "")
+        hostname = urlsplit(f"//{host}").hostname or ""
+        try:
+            ipaddress.ip_address(hostname)
+            host_is_ip = True
+        except ValueError:
+            host_is_ip = False
+        allowed = (
+            urlsplit(origin).netloc == host
+            and (hostname == "localhost" or host_is_ip)
+            and self.headers.get(WRITE_HEADER) == "1"
+        )
+        if not allowed:
+            self.reply(403, {"error": "forbidden browser write"})
+        return allowed
+
+    def reply(self, status, body, cors=False):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        self.send_data(status, data, "application/json; charset=utf-8")
+        extra = (("Access-Control-Allow-Origin", "*"),) if cors else ()
+        self.send_data(status, data, "application/json; charset=utf-8", extra)
 
     def do_PUT(self):
         self.write_file("replace")
@@ -280,11 +463,13 @@ class WebFiles:
     def do_DELETE(self):
         self.write_file("delete")
 
-    def send_data(self, status, data, content_type):
+    def send_data(self, status, data, content_type, extra_headers=()):
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("X-Content-Type-Options", "nosniff")
+            for name, value in extra_headers:
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -309,15 +494,16 @@ class WebFiles:
         query = parse_qs(urlsplit(self.path).query)
         tail = query.get("tail", [None])[0]
         level = query.get("level", [None])[0]
-        if (tail is not None or level is not None) and area != "log":
-            raise ValueError("tail and level apply only to log files")
+        q = query.get("q", [None])[0] or None
+        if (tail is not None or level is not None or q is not None) and area != "log":
+            raise ValueError("tail, level and q apply only to log files")
         if tail is not None:
             if not (tail.isascii() and tail.isdigit() and int(tail) > 0):
                 raise ValueError("tail must be a positive integer")
             tail = int(tail)
         if level is not None and level not in LEVELS:
             raise ValueError(f"level must be one of: {', '.join(LEVELS)}")
-        return tail, level
+        return tail, level, q
 
     def get_web_or_file(self):
         path = unquote(urlsplit(self.path).path)
@@ -340,7 +526,7 @@ class WebFiles:
                 self.reply(200, {"files": names})
                 return
             try:
-                tail, level = self.log_query(area)
+                tail, level, q = self.log_query(area)
             except ValueError as error:
                 self.reply(400, {"error": str(error)})
                 return
@@ -351,9 +537,9 @@ class WebFiles:
             except ValueError as error:
                 self.reply(403, {"error": str(error)})
                 return
-            if tail is not None or level is not None:
+            if tail is not None or level is not None or q is not None:
                 try:
-                    data = select_log(target, tail, level)
+                    data = select_log(target, tail, level, q)
                 except FileNotFoundError:
                     self.reply(404, {"error": "file not found"})
                     return
@@ -395,6 +581,8 @@ class WebFiles:
         self.send_data(200, data, content_type)
 
     def write_file(self, operation):
+        if not self.check_write_allowed():
+            return
         path = unquote(urlsplit(self.path).path)
         if not path.startswith("/files/api/"):
             self.reply(404, {"error": "not found"})
@@ -452,6 +640,9 @@ class WebFiles:
 def configure_server(server, service):
     server.file_root = prepare(service)
     server.file_lock = threading.Lock()
+    server.health_last_ok = None
+    server.health_last_error = None
+    server.health_last_error_text = None
 
 
 def log_web_ui(logger, server):

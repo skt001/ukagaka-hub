@@ -18,7 +18,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+
+# Tests talk to loopback services directly; environment proxies must not intercept.
+urlopen = build_opener(ProxyHandler({})).open
 
 import sstp
 import voice
@@ -273,6 +276,56 @@ class VoiceTests(unittest.TestCase):
                 finally:
                     stop.set()
                     workers.join()
+
+    def test_scope_accepts_direct_style_ids_and_segments_h_tag(self):
+        self.assertIsNone(voice.validate_body({"text": "x", "scope": 42}))
+        for bad in (-1, True, "42"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                voice.validate_body({"text": "x", "scope": bad})
+        self.assertEqual(sstp.segments(r"\0a\h[42]b\1c\e"),
+                         [(0, "a"), (42, "b"), (1, "c")])
+        with tempfile.TemporaryDirectory() as directory:
+            txt = Path(directory) / "txt"
+            txt.mkdir()
+            server = SimpleNamespace(
+                txt=txt, main_style=108, sub_style=3, names=voice.Uuid7(),
+                speech_thread=SimpleNamespace(is_alive=lambda: True))
+            voice.process_send(server, {"text": "hello", "scope": 42})
+            voice.process_send(server, {"text": "main", "scope": 0})
+            names = sorted(path.name for path in txt.iterdir())
+            self.assertTrue(any(name.endswith("_42.txt") for name in names), names)
+            self.assertTrue(any(name.endswith("_108.txt") for name in names), names)
+
+    def test_synthesize_caps_engine_responses_and_playone_uses_timeout(self):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                return b"12345"
+
+        with patch.object(voice, "urlopen", return_value=FakeResponse()):
+            with self.assertRaises(ValueError):
+                voice.synthesize("http://engine", 3, "text", max_bytes=4)
+        with patch.object(voice.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0)) as run:
+            self.assertEqual(voice.play_one("player", Path("x.wav")), 0)
+            self.assertEqual(run.call_args.kwargs["timeout"], voice.PLAYER_TIMEOUT)
+
+    def test_convert_warns_about_nonconforming_txt_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            for name in ("txt", "wav", "mp3", "done"):
+                (base / name).mkdir()
+            (base / "txt" / "memo-warn-check.txt").write_text("memo", encoding="utf-8")
+            with self.assertLogs("voice.system", level="WARNING") as logs:
+                self.assertTrue(voice.convert("http://engine", base / "txt", base / "wav",
+                                              base / "mp3", base / "done", None))
+            self.assertTrue(any("memo-warn-check.txt" in line for line in logs.output))
+            self.assertTrue((base / "txt" / "memo-warn-check.txt").exists())
 
     def test_sakura_script_segments_preserve_escaped_text_and_scopes(self):
         script = r"\0こんにちは\s[10]\\\%\1世界\w3\0終わり\e"

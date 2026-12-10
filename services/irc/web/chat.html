@@ -13,29 +13,64 @@
     .send-row button { margin: 0; }
     .bar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
     .bar select { padding: .4rem; font: inherit; }
+    .chat-layout { display: flex; gap: 1rem; align-items: flex-start; }
+    .chat-main { flex: 1 1 32rem; min-width: 0; }
+    .chat-side { flex: 0 1 16rem; min-width: 12rem; }
+    #members { margin: .2rem 0; padding-left: 1.2rem; }
+    #members .mark { font-weight: bold; }
+    @media (max-width: 800px) {
+      .chat-layout { flex-direction: column; }
+      .chat-side { width: 100%; }
+    }
   </style>
 </head>
 <body data-service="irc">
-  <header><h1>IRC チャット</h1><p>チャンネルログの表示と発言</p></header>
+  <header><h1>IRC チャット <span data-listen-port></span></h1><p>チャンネルログの表示と発言</p></header>
   <main>
     <div class="bar">
       <label>チャンネル <select id="channel"></select></label>
+      <label>DM <select id="dm-peer"></select></label>
       <button id="reload">更新</button>
     </div>
-    <div id="log" aria-live="off"></div>
-    <div class="send-row">
-      <input id="text" placeholder="発言を入力" autocomplete="off">
-      <button id="send">送信</button>
+    <p><span id="conn"></span> トピック: <span id="topic">確認しています…</span></p>
+    <div class="chat-layout">
+      <div class="chat-main">
+        <div id="log" aria-live="off"></div>
+        <div class="send-row">
+          <input id="text" placeholder="発言を入力" autocomplete="off">
+          <button id="send" class="primary">送信</button>
+        </div>
+        <pre id="result" aria-live="polite"></pre>
+        <p>3秒ごとに自動で更新します。自分の発言もログに記録されて表示されます。<code>/me 動作</code> でアクションとして送ります。DMはファイルに記録せず、メモリ上だけをこの画面で表示します（再起動で消えます）。</p>
+      </div>
+      <aside class="chat-side">
+        <section>
+          <h2>メンバー</h2>
+          <ul id="members"></ul>
+        </section>
+      </aside>
     </div>
-    <pre id="result" aria-live="polite"></pre>
-    <p>3秒ごとに自動で更新します。自分の発言もログに記録されて表示されます。<code>/me 動作</code> でアクションとして送ります。</p>
   </main>
   <script>
     const channelSelect = document.getElementById("channel");
+    const dmSelect = document.getElementById("dm-peer");
     const logView = document.getElementById("log");
     const textInput = document.getElementById("text");
     const result = document.getElementById("result");
+    const topicView = document.getElementById("topic");
+    const connView = document.getElementById("conn");
+    const membersView = document.getElementById("members");
+    const sendButton = document.getElementById("send");
     let shown = null;
+    let shownDmKey = null;
+    let sending = false;
+    let logChannels = [];
+    let stateData = null;
+    let dmPeer = "";
+
+    for (const el of document.querySelectorAll("[data-listen-port]")) {
+      el.textContent = location.port ? `(:${location.port})` : "";
+    }
 
     function currentChannel() {
       return channelSelect.value || "";
@@ -49,6 +84,36 @@
       }
     }
 
+    function channelEntry(name) {
+      return (stateData?.channels || []).find(ch => ch.name === name) || null;
+    }
+
+    function channelLogFile(name) {
+      return channelEntry(name)?.log_file || `${name}.log`;
+    }
+
+    function rebuildChannelOptions() {
+      const keep = currentChannel() || hashChannel();
+      const options = [];
+      const coveredStems = new Set();
+      for (const ch of stateData?.channels || []) {
+        options.push(ch.name);
+        if (ch.log_file) coveredStems.add(ch.log_file.replace(/\.log$/, ""));
+      }
+      for (const stem of logChannels) {
+        if (coveredStems.has(stem) || options.includes(stem)) continue;
+        options.push(stem);
+      }
+      channelSelect.replaceChildren();
+      for (const name of options) {
+        const option = document.createElement("option");
+        option.value = name;
+        option.textContent = name;
+        channelSelect.appendChild(option);
+      }
+      if (options.includes(keep)) channelSelect.value = keep;
+    }
+
     async function loadChannels() {
       let response;
       try {
@@ -58,25 +123,115 @@
         return;
       }
       const body = await response.json().catch(() => ({}));
-      const channels = (body.files || [])
-        .filter(name => name.startsWith("#") && name.endsWith(".log"))
+      logChannels = (body.files || [])
+        .filter(name => name.endsWith(".log")
+          && !["server.log", "client.log", "system.log"].includes(name))
         .map(name => name.slice(0, -4));
-      const keep = currentChannel() || hashChannel();
-      channelSelect.replaceChildren();
-      for (const channel of channels) {
-        const option = document.createElement("option");
-        option.value = channel;
-        option.textContent = channel;
-        channelSelect.appendChild(option);
+      rebuildChannelOptions();
+      if (!logChannels.length && !stateData?.channels?.length) {
+        result.textContent = "チャンネルログはまだありません。";
       }
-      if (channels.includes(keep)) channelSelect.value = keep;
-      if (!channels.length) result.textContent = "チャンネルログはまだありません。";
+    }
+
+    function renderTopicMembers() {
+      const entry = channelEntry(currentChannel());
+      connView.textContent = stateData
+        ? (stateData.connected ? `接続中（${stateData.nick}） ` : "未接続 ")
+        : "";
+      topicView.textContent = !stateData ? "状態を取得できません"
+        : entry ? (entry.topic || "（トピックはありません）")
+        : "切断中（履歴のみ表示）";
+      membersView.replaceChildren();
+      const addLine = text => {
+        const li = document.createElement("li");
+        li.textContent = text;
+        membersView.appendChild(li);
+      };
+      if (!stateData) { addLine("状態を取得できません"); return; }
+      if (!entry) { addLine("切断中"); return; }
+      if (entry.names_pending) { addLine("メンバー取得中…"); return; }
+      if (!entry.members.length) { addLine("メンバーはまだ知れていません"); return; }
+      for (const member of entry.members) {
+        const li = document.createElement("li");
+        if (member.mark) {
+          const mark = document.createElement("span");
+          mark.className = "mark";
+          mark.textContent = member.mark;
+          li.append(mark, document.createTextNode(member.nick));
+        } else {
+          li.textContent = member.nick;
+        }
+        membersView.appendChild(li);
+      }
+    }
+
+    function renderDmOptions() {
+      dmSelect.replaceChildren();
+      const none = document.createElement("option");
+      none.value = "";
+      none.textContent = "（チャンネル表示）";
+      dmSelect.append(none);
+      const peers = (stateData?.dms || []).map(dm => dm.peer);
+      for (const peer of peers) {
+        const option = document.createElement("option");
+        option.value = peer;
+        option.textContent = peer;
+        dmSelect.append(option);
+      }
+      if (dmPeer && !peers.includes(dmPeer)) {
+        const option = document.createElement("option");
+        option.value = dmPeer;
+        option.textContent = dmPeer;
+        dmSelect.append(option);
+      }
+      dmSelect.value = dmPeer;
+    }
+
+    function renderDmLog() {
+      const dm = (stateData?.dms || []).find(item => item.peer === dmPeer) || null;
+      const key = dmPeer + "\n" + JSON.stringify(dm?.messages || []);
+      if (key === shownDmKey) return;
+      const nearBottom = logView.scrollHeight - logView.scrollTop - logView.clientHeight < 40;
+      shownDmKey = key;
+      logView.replaceChildren();
+      const messages = dm?.messages || [];
+      if (!messages.length) {
+        const div = document.createElement("div");
+        div.textContent = "このDMはまだありません。";
+        logView.appendChild(div);
+        return;
+      }
+      for (const message of messages) {
+        const div = document.createElement("div");
+        div.textContent = `[${message.time}] ${message.action
+          ? `* ${message.nick} ${message.text}`
+          : `<${message.nick}> ${message.text}`}`;
+        logView.appendChild(div);
+      }
+      if (nearBottom) logView.scrollTop = logView.scrollHeight;
+    }
+
+    async function fetchState() {
+      let response;
+      try {
+        response = await fetch("/v1/state");
+      } catch {
+        return;
+      }
+      if (!response.ok) return;
+      stateData = await response.json().catch(() => null);
+      if (!stateData) return;
+      rebuildChannelOptions();
+      renderDmOptions();
+      renderTopicMembers();
+      if (dmPeer) renderDmLog();
     }
 
     async function refresh() {
+      if (dmPeer) { renderDmLog(); return; }
       const channel = currentChannel();
       if (!channel) return;
-      const name = encodeURIComponent(channel + ".log");
+      const name = encodeURIComponent(channelLogFile(channel));
       let response;
       try {
         response = await fetch(`/files/log/${name}?tail=300`);
@@ -101,45 +256,77 @@
     }
 
     async function send() {
-      const channel = currentChannel();
+      if (sending) return;
+      const target = dmPeer || currentChannel();
       const text = textInput.value;
-      if (!channel || !text) return;
+      if (!target || !text) return;
       const line = text.startsWith("/me ")
-        ? `PRIVMSG ${channel} :\x01ACTION ${text.slice(4)}\x01`
-        : `PRIVMSG ${channel} :${text}`;
-      let response;
+        ? `PRIVMSG ${target} :\x01ACTION ${text.slice(4)}\x01`
+        : `PRIVMSG ${target} :${text}`;
+      sending = true;
+      sendButton.disabled = true;
       try {
-        response = await fetch("/v1/command", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({line}),
-        });
-      } catch {
-        result.textContent = "送信できません。";
-        return;
+        let response;
+        try {
+          response = await fetch("/v1/command", {
+            method: "POST",
+            headers: {"Content-Type": "application/json", "X-Ukagaka-Request": "1"},
+            body: JSON.stringify({line}),
+          });
+        } catch {
+          result.textContent = "送信できません。";
+          return;
+        }
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          result.textContent = `送信できません: ${body.error || response.status}`;
+          return;
+        }
+        result.textContent = "";
+        textInput.value = "";
+        shown = null;
+        shownDmKey = null;
+        if (dmPeer) {
+          await fetchState();
+          renderDmLog();
+        } else {
+          await refresh();
+        }
+      } finally {
+        sending = false;
+        sendButton.disabled = false;
       }
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({}));
-        result.textContent = `送信できません: ${body.error || response.status}`;
-        return;
-      }
-      result.textContent = "";
-      textInput.value = "";
-      shown = null;
-      await refresh();
     }
 
     channelSelect.addEventListener("change", () => {
+      dmPeer = "";
+      dmSelect.value = "";
       location.hash = encodeURIComponent(currentChannel());
       shown = null;
+      shownDmKey = null;
+      renderTopicMembers();
       refresh();
     });
-    document.getElementById("reload").addEventListener("click", async () => { await loadChannels(); shown = null; await refresh(); });
-    document.getElementById("send").addEventListener("click", send);
+    dmSelect.addEventListener("change", () => {
+      dmPeer = dmSelect.value;
+      shown = null;
+      shownDmKey = null;
+      if (dmPeer) renderDmLog(); else refresh();
+    });
+    document.getElementById("reload").addEventListener("click", async () => {
+      await loadChannels();
+      await fetchState();
+      shown = null;
+      shownDmKey = null;
+      await refresh();
+    });
+    sendButton.addEventListener("click", send);
     textInput.addEventListener("keydown", event => { if (event.key === "Enter") send(); });
 
-    (async () => { await loadChannels(); await refresh(); })();
-    setInterval(async () => { await loadChannels(); await refresh(); }, 3000);
+    (async () => { await loadChannels(); await fetchState(); renderTopicMembers(); await refresh(); })();
+    setInterval(async () => { await loadChannels(); await fetchState(); await refresh(); }, 3000);
   </script>
 </body>
 </html>
+
+

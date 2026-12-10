@@ -8,11 +8,11 @@
   <script src="/_ui.js" defer></script>
 </head>
 <body data-service="hub">
-  <header><h1>HUB 管理画面</h1><p>APIリファレンスとファイル操作</p></header>
+  <header><h1>HUB 管理画面 <span data-listen-port></span></h1><p>APIリファレンスとファイル操作</p></header>
   <main>
     <section>
       <h2>テキストを送る</h2>
-      <p><code>POST /v1/send</code> — <code>api/send.txt</code> にJSONを1行追記します。下のファイル操作で同じJSONを改行付きで追記しても同じ処理になります。</p>
+      <p><code>POST /v1/send</code> — <code>api/send.txt</code> にJSONを1行追記します。通常の送信はこのAPIが正経路です。下のファイル操作で同じJSONを改行付きで追記しても同じキューに入りますが、こちらは互換のための副経路です。</p>
       <pre>curl -H 'Content-Type: application/json' -d '{"text":"こんにちは"}' http://127.0.0.1:8090/v1/send</pre>
       <label>テキスト<textarea id="send-value" rows="3"></textarea></label>
       <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
@@ -26,7 +26,7 @@
       <p>各ファイルをポーリングし、SSTP担当に送信します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。SSTP担当への送信が無効ならAPIは503を返し、ファイルは処理せず保持します。処理失敗は <code>client.log</code> を確認してください。</p>
     </section>
     <section id="files"></section>
-    <section><h2>状態</h2><p><a href="/health"><code>GET /health</code></a> — 稼働状態。送信先の稼働は保証しません。</p></section>
+    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 稼働状態とキューの滞留。送信先の稼働は保証しません。</p></section>
   </main>
 </body>
 </html>

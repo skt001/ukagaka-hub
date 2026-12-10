@@ -1,14 +1,29 @@
 :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.55; }
+body[data-service="hub"] { --accent: #2563eb; }
+body[data-service="irc"] { --accent: #1a7f37; }
+body[data-service="sstp"] { --accent: #7c3aed; }
+body[data-service="voice"] { --accent: #c2410c; }
 body { max-width: 64rem; margin: auto; padding: 1rem; }
 header { padding: .5rem 0; }
-h1 { margin-bottom: 0; }
+h1 { margin-bottom: 0; padding-bottom: .2rem; border-bottom: 3px solid var(--accent, #8888); }
 section { border: 1px solid #8888; border-radius: .5rem; padding: 1rem; margin: 1rem 0; }
 h2 { margin-top: 0; }
 pre { background: #8882; padding: .6rem; overflow-wrap: anywhere; white-space: pre-wrap; }
 label { display: block; margin: .6rem 0; }
 input, textarea { box-sizing: border-box; display: block; width: 100%; padding: .5rem; font: inherit; }
 button { padding: .4rem .8rem; margin: .2rem .3rem .2rem 0; }
+button.primary { font-weight: bold; border: 2px solid var(--accent, #888); }
+button:disabled { opacity: .55; }
 .danger { color: #e55; }
+hr.sep { border: 0; border-top: 1px solid #8888; margin: 2rem 0; }
+.legacy { background: #b5890026; }
+.chip-ok { color: #1a7f37; font-weight: bold; }
+.chip-ng { color: #c0392b; font-weight: bold; }
+.chip-unknown { color: #888; }
+@media (prefers-color-scheme: dark) {
+  .chip-ok { color: #4ade80; }
+  .chip-ng { color: #f87171; }
+}
 .log-controls { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; }
 .log-controls input, .log-controls select { width: auto; }
 #log-lines { font-family: ui-monospace, monospace; font-size: .9rem; overflow-x: auto; }

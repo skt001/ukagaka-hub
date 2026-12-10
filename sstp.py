@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from common.instance import service_instance
-from common.web_api import add_log_argument, apply_section, configure_server, enqueue, escape_text, load_config, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
+from common.web_api import add_log_argument, apply_section, attach_config_info, configure_server, enqueue, escape_text, health_tail, install_sigterm_handler, load_resolved_config, log_config_info, log_web_ui, note_health, PeerError, peer, queue_pending_lines, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
 
 # Configured peers are contacted directly; environment proxies
 # (http_proxy and friends) must not intercept them.
@@ -71,6 +71,17 @@ def segments(script: str) -> list[tuple[int, str]]:
             scope = int(nxt)
             i += 2
             continue
+        if nxt == "h" and i + 2 < len(script) and script[i + 2] == "[":
+            # Extension for VOICE連携: \h[<style ID>] speaks with that
+            # VOICEVOX style directly. IDs 0 and 1 keep the main/sub
+            # alias meaning of \0 and \1 (see voice.validate_body).
+            end = script.find("]", i + 3)
+            if end > i + 3 and script[i + 3:end].isascii() \
+                    and script[i + 3:end].isdigit():
+                flush()
+                scope = int(script[i + 3:end])
+                i = end + 1
+                continue
         i += 1
         while i < len(script) and script[i] in TAG_NAME_CHARS:
             i += 1
@@ -231,6 +242,10 @@ def process_send(server, body):
             try:
                 requests.put_nowait(body["script"])
             except queue.Full:
+                dropped = getattr(server, "delivery_dropped", None)
+                if dropped is None:
+                    dropped = server.delivery_dropped = {}
+                dropped[name] = dropped.get(name, 0) + 1
                 LOG.error("%s delivery queue full; message not retried", name)
         return
     elif server.use_target:
@@ -240,10 +255,15 @@ def process_send(server, body):
 
 
 def deliver_sstp(server, script):
-    code, status = send_sstp(server.target_host, server.target_port, server.sender,
-                             server.charset, server.timeout, script)
-    if code != 200:
-        raise PeerError("SSTP", f"{server.target_host}:{server.target_port}", f"rejected: {status}")
+    try:
+        code, status = send_sstp(server.target_host, server.target_port, server.sender,
+                                 server.charset, server.timeout, script)
+        if code != 200:
+            raise PeerError("SSTP", f"{server.target_host}:{server.target_port}", f"rejected: {status}")
+    except Exception as error:
+        note_health(server, False, error)
+        raise
+    note_health(server, True)
     CLIENT.info("SSTP accepted request: %s", status)
 
 
@@ -258,6 +278,7 @@ def start_queues(server):
     delivery_stop = threading.Event()
 
     def deliver_voice(script):
+        failed = False
         for scope, text in segments(script):
             body = json.dumps({"text": text, "scope": scope}, ensure_ascii=False).encode("utf-8")
             request = Request(server.voice_url + "/v1/send", data=body,
@@ -268,7 +289,11 @@ def start_queues(server):
                     with urlopen(request, timeout=server.timeout) as response:
                         response.read(MAX_BODY)
             except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+                failed = True
+                note_health(server, False, error)
                 report(LOG, error)
+        if not failed:
+            note_health(server, True)
 
     def run_delivery(requests, send):
         while not delivery_stop.is_set():
@@ -279,6 +304,7 @@ def start_queues(server):
             try:
                 send(script)
             except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+                note_health(server, False, error)
                 report(LOG, error, "Message not retried")
             finally:
                 requests.task_done()
@@ -327,11 +353,32 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, {"service": "sstp", "status": "running"})
+            dropped = getattr(self.server, "delivery_dropped", {}) or {}
+            queues = {}
+            for label, attr in (("SSTP", "sstp_requests"), ("VOICE", "voice_requests")):
+                pending_queue = getattr(self.server, attr, None)
+                queues[label.lower()] = {
+                    "pending": pending_queue.qsize() if pending_queue is not None else 0,
+                    "capacity": 256,
+                    "dropped_full": dropped.get(label, 0),
+                }
+            body = {
+                "service": "sstp", "status": "running",
+                "use_target": bool(getattr(self.server, "use_target", True)),
+                "use_voice": bool(getattr(self.server, "use_voice", True)),
+                "delivery_queues": queues,
+                "queue_pending": {
+                    "send.txt": queue_pending_lines(self.server, "send.txt"),
+                },
+            }
+            body.update(health_tail(self.server))
+            self.reply(200, body, cors=True)
         else:
             self.get_web_or_file()
 
     def do_POST(self):
+        if not self.check_write_allowed():
+            return
         if self.path.startswith("/files/"):
             self.write_file("append")
             return
@@ -361,7 +408,7 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replace", action="store_true", help="stop the existing instance from this repository")
-    parser.add_argument("--config", help="TOML configuration file (default: .ukagaka in current directory)")
+    parser.add_argument("--config", help="TOML configuration file (default: .ukagaka in current directory, then ~/.ukagaka)")
     parser.add_argument("--listen-host")
     parser.add_argument("--listen-port", type=int)
     parser.add_argument("--target-host")
@@ -384,8 +431,8 @@ def parse_args(argv=None):
         "sender": "UkagakaHub", "charset": "UTF-8", "timeout": 5,
         "use_target": True, "use_voice": True, "voice_url": "http://127.0.0.1:8093",
     }
-    path = Path(args.config if args.config is not None else ".ukagaka")
-    config = load_config(parser, path, args.config is not None)
+    config, chosen, checked = load_resolved_config(parser, args.config)
+    attach_config_info(args, chosen, checked, config)
     apply_section(parser, args, config, "sstp", defaults, numeric={"timeout", "client_timeout"})
     ports = (args.target_port, args.client_port, args.listen_port)
     if (
@@ -418,12 +465,14 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    install_sigterm_handler()
     with service_instance("sstp", args.replace) as instance:
         run(args, instance)
 
 
 def run(args, instance):
     setup_logging("sstp", args.log_levels)
+    log_config_info(LOG, args)
     server = ThreadingHTTPServer((args.listen_host, args.listen_port), Handler)
     configure_server(server, "sstp")
     server.target_host = args.target_host
