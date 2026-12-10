@@ -29,10 +29,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from voice import ENGINE_TIMEOUT, segment_name
 
+# The ENGINE is contacted directly; environment proxies must not intercept it.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def get_speakers(engine: str) -> list[dict]:
-    with urllib.request.urlopen(f"{engine}/speakers",
-                                timeout=ENGINE_TIMEOUT) as r:
+    with _OPENER.open(f"{engine}/speakers",
+                      timeout=ENGINE_TIMEOUT) as r:
         return json.load(r)
 
 

@@ -24,10 +24,14 @@ import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from common.instance import service_instance
 from common.web_api import WebFiles, add_log_argument, apply_section, configure_server, enqueue, load_config, log_web_ui, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url
+
+# Configured peers are contacted directly; environment proxies
+# (http_proxy and friends) must not intercept them.
+urlopen = build_opener(ProxyHandler({})).open
 
 LOG = logging.getLogger("voice.system")
 SERVER = logging.getLogger("voice.server")
@@ -455,7 +459,7 @@ def play(wav, mp3, done, player, ffmpeg, discard=False):
             except OSError as error:
                 CLIENT.error("Cannot start player %s: %s", player_name, error)
                 return False
-            except RuntimeError as error:
+            except (RuntimeError, ValueError) as error:
                 CLIENT.error("Playback failed (%s): %s", player_name, error)
                 return False
             if code != 0:
@@ -616,6 +620,8 @@ def parse_args(argv=None):
         parser.error("listen host and player must be non-empty")
     if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in args.listen_host):
         parser.error("listen host must be a single host without whitespace")
+    if any(ord(c) < 32 or ord(c) == 127 for c in args.player):
+        parser.error("player must not contain control characters")
     if not 1 <= args.listen_port <= 65535 or min(args.main, args.sub) < 0:
         parser.error("invalid listen port or style ID")
     if not math.isfinite(args.interval) or args.interval <= 0:

@@ -17,8 +17,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
+# The local ENGINE is contacted directly; environment proxies must not
+# intercept it.
+urlopen = build_opener(ProxyHandler({})).open
 
 VERSION_URL = "http://127.0.0.1:50021/version"
 

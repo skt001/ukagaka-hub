@@ -19,10 +19,14 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from common.instance import service_instance
 from common.web_api import add_log_argument, apply_section, configure_server, enqueue, escape_text, load_config, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
+
+# Configured peers are contacted directly; environment proxies
+# (http_proxy and friends) must not intercept them.
+urlopen = build_opener(ProxyHandler({})).open
 
 LOG = logging.getLogger("sstp.system")
 CLIENT = logging.getLogger("sstp.client")
@@ -72,7 +76,12 @@ def segments(script: str) -> list[tuple[int, str]]:
             i += 1
         if i < len(script) and script[i] == "[":
             end = script.find("]", i)
-            i = len(script) if end < 0 else end + 1
+            if end < 0:
+                # Unclosed tag: drop only the bracket and keep speaking
+                # the rest instead of swallowing it as tag arguments.
+                i += 1
+            else:
+                i = end + 1
     flush()
     return result
 
@@ -107,7 +116,10 @@ def send_sstp(host, port, sender, charset, timeout, script):
                 data.extend(part)
                 if len(data) > MAX_BODY:
                     raise PeerError("SSTP", target, "response exceeds limit")
-    status = bytes(data).split(b"\r\n", 1)[0].decode("ascii", "strict")
+    try:
+        status = bytes(data).split(b"\r\n", 1)[0].decode("ascii", "strict")
+    except UnicodeDecodeError as error:
+        raise PeerError("SSTP", target, "invalid response status") from error
     match = re.fullmatch(r"SSTP/1\.[01] ([0-9]{3})(?: .*)?", status)
     if not match:
         raise PeerError("SSTP", target, "invalid response status")

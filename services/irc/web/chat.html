@@ -41,13 +41,27 @@
       return channelSelect.value || "";
     }
 
+    function hashChannel() {
+      try {
+        return decodeURIComponent(location.hash.slice(1));
+      } catch {
+        return location.hash.slice(1);
+      }
+    }
+
     async function loadChannels() {
-      const response = await fetch("/files/log/");
-      const body = await response.json();
+      let response;
+      try {
+        response = await fetch("/files/log/");
+      } catch {
+        result.textContent = "チャンネル一覧を取得できません。";
+        return;
+      }
+      const body = await response.json().catch(() => ({}));
       const channels = (body.files || [])
         .filter(name => name.startsWith("#") && name.endsWith(".log"))
         .map(name => name.slice(0, -4));
-      const keep = currentChannel() || decodeURIComponent(location.hash.slice(1));
+      const keep = currentChannel() || hashChannel();
       channelSelect.replaceChildren();
       for (const channel of channels) {
         const option = document.createElement("option");
@@ -63,9 +77,16 @@
       const channel = currentChannel();
       if (!channel) return;
       const name = encodeURIComponent(channel + ".log");
-      const response = await fetch(`/files/log/${name}?tail=300`);
+      let response;
+      try {
+        response = await fetch(`/files/log/${name}?tail=300`);
+      } catch {
+        result.textContent = "ログを取得できません。";
+        return;
+      }
       if (!response.ok) { result.textContent = `ログを取得できません: ${response.status}`; return; }
-      const text = await response.text();
+      const text = await response.text().catch(() => null);
+      if (text === null) { result.textContent = "ログを取得できません。"; return; }
       if (text === shown) return;
       const nearBottom = logView.scrollHeight - logView.scrollTop - logView.clientHeight < 40;
       shown = text;
@@ -86,11 +107,17 @@
       const line = text.startsWith("/me ")
         ? `PRIVMSG ${channel} :\x01ACTION ${text.slice(4)}\x01`
         : `PRIVMSG ${channel} :${text}`;
-      const response = await fetch("/v1/command", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({line}),
-      });
+      let response;
+      try {
+        response = await fetch("/v1/command", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({line}),
+        });
+      } catch {
+        result.textContent = "送信できません。";
+        return;
+      }
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         result.textContent = `送信できません: ${body.error || response.status}`;

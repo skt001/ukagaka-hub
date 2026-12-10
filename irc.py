@@ -21,10 +21,14 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from common.instance import service_instance
 from common.web_api import add_log_argument, apply_section, configure_server, enqueue, load_config, LOG_BACKUP_COUNT, LOG_MAX_BYTES, log_web_ui, PeerError, peer, report, resolve_log, setup_logging, start_text_worker, start_worker, validate_http_url, WebFiles
+
+# Configured peers are contacted directly; environment proxies
+# (http_proxy and friends) must not intercept them.
+urlopen = build_opener(ProxyHandler({})).open
 
 LOG = logging.getLogger("irc.system")
 CLIENT = logging.getLogger("irc.client")
@@ -213,7 +217,12 @@ def process_text(server, file, stop):
 def process_queued_command(server, body):
     if not isinstance(body, dict) or set(body) != {"line"} or not isinstance(body["line"], str):
         raise ValueError("expected an object containing only line")
-    future = asyncio.run_coroutine_threadsafe(server.bot.send_command(body["line"]), server.loop)
+    coro = server.bot.send_command(body["line"])
+    try:
+        future = asyncio.run_coroutine_threadsafe(coro, server.loop)
+    except RuntimeError:
+        coro.close()
+        raise
     try:
         future.result(timeout=10)
     except FutureTimeoutError as error:
@@ -245,9 +254,13 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict) or set(body) != {"line"} or not isinstance(body["line"], str):
                 raise ValueError("expected an object containing only line")
-            future = asyncio.run_coroutine_threadsafe(
-                self.server.bot.send_command(body["line"]), self.server.loop
-            )
+            coro = self.server.bot.send_command(body["line"])
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, self.server.loop)
+            except RuntimeError:
+                coro.close()
+                self.reply(502, {"error": "IRC command failed"})
+                return
             future.result(timeout=10)
         except (ValueError, UnicodeError) as error:
             self.reply(400, {"error": str(error)})
@@ -255,6 +268,9 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
         except FutureTimeoutError:
             future.cancel()
             self.reply(502, {"error": "IRC command timed out", "delivery": "unknown"})
+            return
+        except RuntimeError:
+            self.reply(502, {"error": "IRC command failed"})
             return
         except OSError as error:
             report(LOG, error, "IRC command failed")
@@ -277,6 +293,7 @@ class IRC:
         self.statusmsg = ""
         self.nicklen = DEFAULT_NICKLEN
         self.channel_modes = {}
+        self.chanmodes = ""
         self.prefix_marks = list(PREFIX_MARKS)
         self.prefix_letters = set(PREFIX_LETTERS)
         self.mode_always_arg = set("beIk")
@@ -296,6 +313,22 @@ class IRC:
 
     def fold(self, value):
         return irc_fold(value, self.casemapping)
+
+    def isupport_line(self, nick):
+        tokens = []
+        if self.chantypes:
+            tokens.append(f"CHANTYPES={self.chantypes}")
+        letters = "".join(letter for _, letter in self.prefix_marks)
+        marks = "".join(mark for mark, _ in self.prefix_marks)
+        if letters:
+            tokens.append(f"PREFIX=({letters}){marks}")
+        tokens.append(f"CASEMAPPING={self.casemapping}")
+        tokens.append(f"NICKLEN={self.nicklen}")
+        if self.statusmsg:
+            tokens.append(f"STATUSMSG={self.statusmsg}")
+        if self.chanmodes:
+            tokens.append(f"CHANMODES={self.chanmodes}")
+        return f":hub 005 {nick} " + " ".join(tokens) + " :are supported by this server"
 
     def _is_channel(self, name):
         return is_channel(name, self.chantypes)
@@ -588,7 +621,9 @@ class IRC:
                 if token == "-CHANMODES":
                     self.mode_always_arg = set("beIk")
                     self.mode_add_arg = {"l"}
+                    self.chanmodes = ""
                 elif token.startswith("CHANMODES="):
+                    self.chanmodes = token[len("CHANMODES="):]
                     groups = token[len("CHANMODES="):].split(",")
                     if len(groups) >= 4:
                         self.mode_always_arg = set(groups[0] + groups[1])
@@ -855,7 +890,6 @@ class IRC:
                 await self.send_upstream("NICK " + self.nick)
                 await self.send_upstream(f"USER {self.args.username} 0 * :{self.args.realname}")
                 LOG.info("Connected to IRC %s:%d", self.args.server, self.args.port)
-                delay = 1
                 ping_sent = False
                 while True:
                     try:
@@ -874,6 +908,8 @@ class IRC:
                     if not raw.endswith(b"\n") or line_too_long(raw, CLIENT_TAG_EXTRA):
                         raise ValueError("invalid or oversized IRC line")
                     await self.handle_upstream(decode_line(raw))
+                    if self.registered:
+                        delay = 1
             except (PeerError, OSError, ValueError, asyncio.LimitOverrunError) as error:
                 CLIENT.warning("IRC connection ended: %s; retrying in %ds", error, delay)
             finally:
@@ -899,6 +935,7 @@ class IRC:
                 self.prefix_letters = set(PREFIX_LETTERS)
                 self.mode_always_arg = set("beIk")
                 self.mode_add_arg = {"l"}
+                self.chanmodes = ""
                 if self.upstream:
                     if reader is not None and not self.upstream.is_closing():
                         await self.quit_upstream(reader)
@@ -1037,9 +1074,9 @@ class IRC:
                 if not registered and requested_nick and user_seen and not cap_wait:
                     await send(f":hub 001 {requested_nick} :Connected to IRC bot")
                     await send(f":hub 002 {requested_nick} :Your host is hub, running version UkagakaIRC/1")
-                    await send(f":hub 003 {requested_nick} :This server was created 2026-12-10")
+                    await send(f":hub 003 {requested_nick} :This server was created {datetime.now().strftime('%Y-%m-%d')}")
                     await send(f":hub 004 {requested_nick} hub UkagakaIRC/1 iw bklmntv")
-                    await send(f":hub 005 {requested_nick} CHANTYPES=#& PREFIX=(ov)@+ CASEMAPPING=rfc1459 :are supported by this server")
+                    await send(self.isupport_line(requested_nick))
                     await send(f":hub 422 {requested_nick} :MOTD unavailable")
                     if requested_nick != self.nick:
                         await send(f":{requested_nick}!{self.args.username}@hub NICK :{self.nick}")

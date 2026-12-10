@@ -12,10 +12,14 @@ import math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from common.instance import service_instance
 from common.web_api import add_log_argument, apply_section, configure_server, enqueue, escape_text, load_config, log_web_ui, peer, report, resolve_log, setup_logging, start_worker, validate_http_url, WebFiles
+
+# Configured peers are contacted directly; environment proxies
+# (http_proxy and friends) must not intercept them.
+urlopen = build_opener(ProxyHandler({})).open
 
 LOG = logging.getLogger("hub.system")
 MAX_BODY = 65536

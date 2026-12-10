@@ -123,9 +123,11 @@ def validate_http_url(value, allow_empty=False):
         url = urlsplit(value)
         if url.scheme not in ("http", "https") or not url.hostname:
             raise ValueError("invalid URL")
-        # Callers append paths such as "/v1/send" to this URL, so query,
-        # fragment and userinfo components can never work and fail late.
+        # Callers append paths such as "/v1/send" to this URL, so a path
+        # prefix, query, fragment and userinfo components can never work
+        # and fail late.
         if url.username is not None or url.password is not None or url.query or url.fragment \
+                or url.path not in ("", "/") \
                 or "?" in value or "#" in value \
                 or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
             raise ValueError("invalid URL")
@@ -279,24 +281,29 @@ class WebFiles:
         self.write_file("delete")
 
     def send_data(self, status, data, content_type):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError as error:
+            logging.getLogger(f"{self.service}.server").warning(
+                "Failed to write response: %s", error)
 
     def send_file(self, status, source, content_type):
         """Stream an open binary file without loading it into memory."""
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Length", str(os.fstat(source.fileno()).st_size))
-        self.end_headers()
         try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(os.fstat(source.fileno()).st_size))
+            self.end_headers()
             shutil.copyfileobj(source, self.wfile, length=65536)
-        except OSError:
-            pass
+        except OSError as error:
+            logging.getLogger(f"{self.service}.server").warning(
+                "Failed to write response: %s", error)
 
     def log_query(self, area):
         query = parse_qs(urlsplit(self.path).query)
@@ -328,7 +335,7 @@ class WebFiles:
                                    if p.is_file() and p.resolve().is_relative_to(root.resolve())
                                    and (area != "api" or p.suffix == ".txt"))
                 except OSError as error:
-                    self.reply(500, {"error": str(error)})
+                    self.reply(500, {"error": "could not list files"})
                     return
                 self.reply(200, {"files": names})
                 return
@@ -351,7 +358,7 @@ class WebFiles:
                     self.reply(404, {"error": "file not found"})
                     return
                 except OSError as error:
-                    self.reply(500, {"error": str(error)})
+                    self.reply(500, {"error": "could not read file"})
                     return
                 self.send_data(200, data, "text/plain; charset=utf-8")
                 return
@@ -361,7 +368,7 @@ class WebFiles:
                 self.reply(404, {"error": "file not found"})
                 return
             except OSError as error:
-                self.reply(500, {"error": str(error)})
+                self.reply(500, {"error": "could not read file"})
                 return
             with source:
                 self.send_file(200, source, "text/plain; charset=utf-8")
@@ -380,7 +387,7 @@ class WebFiles:
             self.reply(404, {"error": "file not found"})
             return
         except OSError as error:
-            self.reply(500, {"error": str(error)})
+            self.reply(500, {"error": "could not read file"})
             return
         if path == "/log.html":
             data = data.replace(b"{{SERVICE}}", self.service.upper().encode())
@@ -434,7 +441,7 @@ class WebFiles:
             self.reply(404, {"error": "file or parent directory not found"})
             return
         except OSError as error:
-            self.reply(500, {"error": str(error)})
+            self.reply(500, {"error": "could not write file"})
             return
         finally:
             if temporary is not None:
