@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .ukagaka
+.narutors
 *:Zone.Identifier
 /voicevox-run
 /services/*/.instance*

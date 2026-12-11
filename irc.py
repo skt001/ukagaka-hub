@@ -48,6 +48,9 @@ SERVER_TAG_EXTRA = 4096
 DM_PER_PEER_LIMIT = 100
 DM_TOTAL_LIMIT = 500
 AWAY_PENDING_TIMEOUT = 30
+AUTO_FEATURES = ("rejoin", "join-invite", "op")
+NARUTORS_NAME = ".narutors"
+REJOIN_MAX_DELAY = 300
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _RFC1459_SPECIAL = str.maketrans("[]\\^", "{}|~")
 _RFC1459_STRICT_SPECIAL = str.maketrans("[]\\", "{}|")
@@ -97,6 +100,77 @@ def decode_line(raw):
         return body.decode("utf-8")
     except UnicodeDecodeError:
         return body.decode("latin-1")
+
+
+def parse_narutors(lines, source=NARUTORS_NAME):
+    """Parse trusted-nick lines: one nick per line, '#' comments, blanks ignored.
+
+    Names are kept as written; matching folds them with the casemapping in
+    effect at match time. Lines containing whitespace or control characters
+    are warned about and skipped so one typo cannot stop startup.
+    """
+    names = []
+    for number, raw in enumerate(lines, 1):
+        text = raw.strip()
+        if not text or text.startswith("#"):
+            continue
+        if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in text):
+            LOG.warning("Ignoring invalid line %d in %s: %r", number, source, text)
+            continue
+        names.append(text)
+    return names
+
+
+def narutors_candidates(config_path=None):
+    """Trusted-nick locations in priority order, mirroring config_candidates.
+
+    The chosen configuration file's directory comes first, then the current
+    directory, then the home directory. Without a configuration file only
+    the current and home directories are checked.
+    """
+    directories = []
+    if config_path is not None:
+        directories.append(Path(config_path).resolve().parent)
+    directories.append(Path.cwd())
+    try:
+        home = Path.home()
+    except RuntimeError:
+        home = None
+    if home is not None:
+        directories.append(home)
+    seen = set()
+    candidates = []
+    for directory in directories:
+        if str(directory) in seen:
+            continue
+        seen.add(str(directory))
+        candidates.append(directory / NARUTORS_NAME)
+    return candidates
+
+
+def load_narutors(config_path=None):
+    """Read the first .narutors found; return [] when there is none.
+
+    Callers invoke this only when automatic op or invite join is enabled,
+    so the missing-file warning appears only in that case.
+    """
+    candidates = narutors_candidates(config_path)
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            raw_lines = candidate.read_bytes().splitlines()
+        except OSError as error:
+            LOG.warning("Could not read %s: %s; treating the trusted list as empty",
+                        candidate, error)
+            return []
+        names = parse_narutors((decode_line(line) for line in raw_lines), str(candidate))
+        LOG.info("Read %d trusted nick(s) from %s", len(names), candidate)
+        return names
+    LOG.warning("No %s file found (checked: %s); automatic op and invite join "
+                "will not match anyone", NARUTORS_NAME,
+                ", ".join(str(path) for path in candidates))
+    return []
 
 
 def line_too_long(raw, tag_extra):
@@ -352,9 +426,39 @@ class IRC:
         self.member_modes = {}
         self.events = asyncio.Queue(maxsize=256)
         self.chat_log = None
+        self._pending_join_names = {}
+        self._invite_attempts = {}
+        self._rejoin_tasks = {}
+        self._rejoin_attempts = {}
+        self._join_waiters = {}
+        auto = getattr(args, "auto", None) or []
+        self.narutors = (load_narutors(getattr(args, "config_path", None))
+                         if {"op", "join-invite"} & set(auto) else [])
 
     def fold(self, value):
         return irc_fold(value, self.casemapping)
+
+    def _auto_enabled(self, name):
+        return name in (getattr(self.args, "auto", None) or [])
+
+    def _rejoin_delay(self):
+        value = getattr(self.args, "rejoin_delay", 10)
+        return 10.0 if value is None else float(value)
+
+    def _rejoin_max_attempts(self):
+        value = getattr(self.args, "rejoin_max_attempts", 5)
+        return 5 if value is None else int(value)
+
+    def _invite_cooldown(self):
+        value = getattr(self.args, "invite_cooldown", 60)
+        return 60.0 if value is None else float(value)
+
+    def _trusted(self, nick):
+        if not nick:
+            return False
+        folded = self.fold(nick)
+        return any(self.fold(name) == folded
+                   for name in getattr(self, "narutors", None) or [])
 
     def isupport_line(self, nick):
         tokens = []
@@ -389,8 +493,24 @@ class IRC:
             return
         old = self.casemapping
         marks = "".join(mark for mark, _ in self.prefix_marks)
-        pending = [name for name in (getattr(self.args, "channel", None) or [])
-                   if irc_fold(name, old) in self.own_pending_joins]
+        known_pending = {irc_fold(name, old): name
+                         for name in getattr(self, "_pending_join_names", {}).values()}
+        for name in getattr(self.args, "channel", None) or []:
+            known_pending.setdefault(irc_fold(name, old), name)
+        pending = [known_pending[key] for key in self.own_pending_joins
+                   if key in known_pending]
+        invite_attempts = list(getattr(self, "_invite_attempts", {}).values())
+        rejoin_names = {}
+        tracked = (set(getattr(self, "_rejoin_attempts", {}))
+                   | set(getattr(self, "_rejoin_tasks", {}))
+                   | set(getattr(self, "_join_waiters", {})))
+        for key in tracked:
+            raw = getattr(self, "_pending_join_names", {}).get(key)
+            if raw is None:
+                raw = next((name for name in (getattr(self.args, "channel", None) or [])
+                            if irc_fold(name, old) == key), None)
+            if raw is not None:
+                rejoin_names[key] = raw
         names_channels = [self.joined[key] for key in self.own_names if key in self.joined]
         new_joined = {irc_fold(name, new): name for name in self.joined.values()}
         new_topics = {irc_fold(self.joined.get(key, key), new): topic
@@ -416,9 +536,21 @@ class IRC:
         self.channel_modes = new_channel_modes
         self.members = new_members
         self.member_modes = new_member_modes
-        self.own_pending_joins = {irc_fold(name, new) for name in pending}
+        self._pending_join_names = {irc_fold(name, new): name for name in pending}
+        self.own_pending_joins = set(self._pending_join_names)
         self.own_names = {irc_fold(name, new) for name in names_channels}
         self.dms = {irc_fold(entry["peer"], new): entry for entry in self.dms.values()}
+        self._invite_attempts = {irc_fold(raw, new): (raw, moment)
+                                 for raw, moment in invite_attempts}
+        self._rejoin_attempts = {irc_fold(rejoin_names[key], new): value
+                                 for key, value in getattr(self, "_rejoin_attempts", {}).items()
+                                 if key in rejoin_names}
+        self._rejoin_tasks = {irc_fold(rejoin_names[key], new): value
+                              for key, value in getattr(self, "_rejoin_tasks", {}).items()
+                              if key in rejoin_names}
+        self._join_waiters = {irc_fold(rejoin_names[key], new): value
+                              for key, value in getattr(self, "_join_waiters", {}).items()
+                              if key in rejoin_names}
 
     async def send_upstream(self, line):
         if "\r" in line or "\n" in line or "\x00" in line:
@@ -431,6 +563,17 @@ class IRC:
                 raise ConnectionError("IRC is not connected")
             self.upstream.write(data)
             await self.upstream.drain()
+
+    async def _send_join(self, channel):
+        key = self.fold(channel)
+        self.own_pending_joins.add(key)
+        self._pending_join_names[key] = channel
+        await self.send_upstream(f"JOIN {channel}")
+
+    def _resolve_join_waiter(self, key, success):
+        waiter = self._join_waiters.pop(key, None)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(success)
 
     def sasl_password(self):
         env = getattr(self.args, "sasl_password_env", None)
@@ -851,6 +994,115 @@ class IRC:
         elif command == "MODE" and len(params) >= 2:
             log.post(channel, f"* {nick} sets mode: {' '.join(params[1:])}")
 
+    def _schedule_rejoin(self, channel):
+        if not self._auto_enabled("rejoin"):
+            return
+        max_attempts = self._rejoin_max_attempts()
+        if max_attempts <= 0:
+            return
+        key = self.fold(channel)
+        matched = next((name for name in (getattr(self.args, "channel", None) or [])
+                        if self.fold(name) == key), None)
+        if matched is None:
+            return
+        current = self._rejoin_tasks.get(key)
+        if current is not None and not current.done():
+            return
+        if self._rejoin_attempts.get(key, 0) >= max_attempts:
+            LOG.warning("Automatic rejoin to %s stopped after %d attempt(s) on this connection",
+                        matched, max_attempts)
+            return
+        self._rejoin_tasks[key] = asyncio.create_task(self._rejoin_loop(matched))
+
+    async def _rejoin_loop(self, channel):
+        key = self.fold(channel)
+        max_attempts = self._rejoin_max_attempts()
+        base_delay = self._rejoin_delay()
+        try:
+            while self._rejoin_attempts.get(key, 0) < max_attempts:
+                sent = self._rejoin_attempts.get(key, 0)
+                delay = min(base_delay * (2 ** min(sent, 30)), max(base_delay, REJOIN_MAX_DELAY))
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if key in self.joined or key in self.own_pending_joins:
+                    break
+                waiter = asyncio.get_running_loop().create_future()
+                self._join_waiters[key] = waiter
+                try:
+                    await self._send_join(channel)
+                except (OSError, ValueError) as error:
+                    self._join_waiters.pop(key, None)
+                    self.own_pending_joins.discard(key)
+                    self._pending_join_names.pop(key, None)
+                    LOG.warning("Automatic rejoin to %s could not be sent: %s", channel, error)
+                    break
+                self._rejoin_attempts[key] = self._rejoin_attempts.get(key, 0) + 1
+                if await waiter:
+                    break
+                if self._rejoin_attempts.get(key, 0) >= max_attempts:
+                    LOG.warning("Automatic rejoin to %s gave up after %d attempt(s)",
+                                channel, max_attempts)
+                    break
+        finally:
+            if self._rejoin_tasks.get(key) is asyncio.current_task():
+                self._rejoin_tasks.pop(key, None)
+            self._join_waiters.pop(key, None)
+
+    async def _maybe_join_invite(self, inviter, channel):
+        if not self._auto_enabled("join-invite"):
+            return
+        if not inviter or self.fold(inviter) == self.fold(self.nick):
+            return
+        if not self._is_channel(channel) or not self._trusted(inviter):
+            return
+        key = self.fold(channel)
+        if key in self.joined or key in self.own_pending_joins:
+            return
+        moment = time.monotonic()
+        last = self._invite_attempts.get(key)
+        if last is not None and moment - last[1] < self._invite_cooldown():
+            return
+        self._invite_attempts[key] = (channel, moment)
+        try:
+            await self._send_join(channel)
+        except (OSError, ValueError) as error:
+            self.own_pending_joins.discard(key)
+            self._pending_join_names.pop(key, None)
+            LOG.warning("Automatic join of invited channel %s could not be sent: %s",
+                        channel, error)
+
+    async def _maybe_auto_op(self, joiner, channel):
+        if not self._auto_enabled("op"):
+            return
+        if not joiner or self.fold(joiner) == self.fold(self.nick):
+            return
+        if not self._is_channel(channel) or not self._trusted(joiner):
+            return
+        key = self.fold(channel)
+        if key not in self.joined:
+            return
+        if "o" not in self.member_modes.get(key, {}).get(self.fold(self.nick), set()):
+            return
+        if "o" in self.member_modes.get(key, {}).get(self.fold(joiner), set()):
+            return
+        try:
+            await self.send_upstream(f"MODE {channel} +o {joiner}")
+        except (OSError, ValueError) as error:
+            LOG.warning("Automatic op for %s in %s could not be sent: %s", joiner, channel, error)
+
+    async def _bot_business(self, prefix, command, params):
+        try:
+            speaker = prefix.split("!", 1)[0]
+            if command == "KICK" and len(params) >= 2 \
+                    and self.fold(params[1]) == self.fold(self.nick):
+                self._schedule_rejoin(params[0])
+            elif command == "INVITE" and len(params) >= 2:
+                await self._maybe_join_invite(speaker, params[1])
+            elif command == "JOIN" and params:
+                await self._maybe_auto_op(speaker, params[0])
+        except (OSError, ValueError) as error:
+            LOG.warning("Automatic BOT feature failed for %s: %s", command, error)
+
     async def handle_upstream(self, line):
         if not line.strip():
             return
@@ -871,9 +1123,8 @@ class IRC:
         if command == "001":
             LOG.info("IRC registered as %s", self.nick)
             channels = getattr(self.args, "channel", None) or []
-            self.own_pending_joins = {self.fold(channel) for channel in channels}
             for channel in channels:
-                await self.send_upstream(f"JOIN {channel}")
+                await self._send_join(channel)
             await self.refresh_away()
             return
         if command in ("432", "433") and not self.registered:
@@ -955,7 +1206,9 @@ class IRC:
             key = self.fold(params[0])
             if self.fold(sender) == self.fold(self.nick) and key in self.own_pending_joins:
                 self.own_pending_joins.discard(key)
+                self._pending_join_names.pop(key, None)
                 self.own_names.add(key)
+                self._resolve_join_waiter(key, True)
         if command == "353" and len(params) >= 4 and self.fold(params[2]) in self.own_names:
             return
         if command == "366" and len(params) >= 2 and self.fold(params[1]) in self.own_names:
@@ -963,7 +1216,10 @@ class IRC:
             return
         if command in ("403", "405", "471", "473", "474", "475") and len(params) >= 2 \
                 and self.fold(params[1]) in self.own_pending_joins:
-            self.own_pending_joins.discard(self.fold(params[1]))
+            failed_key = self.fold(params[1])
+            self.own_pending_joins.discard(failed_key)
+            self._pending_join_names.pop(failed_key, None)
+            self._resolve_join_waiter(failed_key, False)
             return
         if command in ("305", "306") and self.own_away_pending:
             self.own_away_pending = False
@@ -974,6 +1230,7 @@ class IRC:
             self.own_mode_pending = False
             return
         await self.broadcast(strip_tags(line))
+        await self._bot_business(prefix, command, params)
         if command == "PRIVMSG" and len(params) >= 2:
             nick = prefix.split("!", 1)[0]
             target, text = params[0], params[1]
@@ -1071,6 +1328,15 @@ class IRC:
                 self.mode_always_arg = set("beIk")
                 self.mode_add_arg = {"l"}
                 self.chanmodes = ""
+                for task in list(self._rejoin_tasks.values()):
+                    task.cancel()
+                if self._rejoin_tasks:
+                    await asyncio.gather(*self._rejoin_tasks.values(), return_exceptions=True)
+                self._rejoin_tasks.clear()
+                self._rejoin_attempts.clear()
+                self._invite_attempts.clear()
+                self._join_waiters.clear()
+                self._pending_join_names.clear()
                 if self.upstream:
                     if reader is not None and not self.upstream.is_closing():
                         await self.quit_upstream(reader)
@@ -1293,6 +1559,15 @@ def parse_args(argv=None):
     parser.add_argument("--username")
     parser.add_argument("--realname")
     parser.add_argument("--channel", action="append")
+    parser.add_argument("--auto", action="append", choices=AUTO_FEATURES, metavar="NAME",
+                        help="enable an automatic BOT feature (repeatable): rejoin, join-invite or op; "
+                             "any --auto replaces the [irc] auto list, it does not add to it")
+    parser.add_argument("--rejoin-delay", type=float,
+                        help="seconds before the first automatic rejoin after a KICK (default: 10)")
+    parser.add_argument("--rejoin-max-attempts", type=int,
+                        help="maximum automatic rejoin JOINs per channel per connection (default: 5; 0 disables rejoining)")
+    parser.add_argument("--invite-cooldown", type=float,
+                        help="seconds to ignore repeat invites to a channel after an automatic join attempt (default: 60)")
     parser.add_argument("--password-env")
     parser.add_argument("--sasl-account")
     parser.add_argument("--sasl-password-env")
@@ -1311,7 +1586,9 @@ def parse_args(argv=None):
     defaults = {
         "server": "dh.ircnet.ne.jp", "port": 6697, "tls": True,
         "nick": None, "username": "Ukagaka_HUB", "realname": "Ukagaka HUB",
-        "channel": ["#ukagaka-hub"], "password_env": None,
+        "channel": ["#ukagaka-hub"], "auto": [],
+        "rejoin_delay": 10, "rejoin_max_attempts": 5, "invite_cooldown": 60,
+        "password_env": None,
         "sasl_account": None, "sasl_password_env": None,
         "client_host": "0.0.0.0", "client_port": 16667,
         "use_hub": True, "hub_url": "http://127.0.0.1:8090", "hub_timeout": 15,
@@ -1324,8 +1601,9 @@ def parse_args(argv=None):
     attach_config_info(args, chosen, checked, config)
     section = apply_section(
         parser, args, config, "irc", defaults,
-        numeric={"hub_timeout", "connect_timeout", "interval", "away_timeout"},
-        types={"nick": str, "username": str, "channel": list, "password_env": str, "sasl_account": str, "sasl_password_env": str},
+        numeric={"hub_timeout", "connect_timeout", "interval", "away_timeout",
+                 "rejoin_delay", "rejoin_max_attempts", "invite_cooldown"},
+        types={"nick": str, "username": str, "channel": list, "auto": list, "password_env": str, "sasl_account": str, "sasl_password_env": str},
     )
     if "channel" in section and not all(isinstance(item, str) for item in section["channel"]):
         parser.error("[irc].channel must contain only strings")
@@ -1345,6 +1623,17 @@ def parse_args(argv=None):
         parser.error(f"hub-url {error}")
     if not math.isfinite(args.interval) or args.interval < 0:
         parser.error("interval must be a non-negative finite number")
+    if any(item not in AUTO_FEATURES for item in args.auto):
+        parser.error("auto features must be only: " + ", ".join(AUTO_FEATURES))
+    args.auto = list(dict.fromkeys(args.auto))
+    if not math.isfinite(args.rejoin_delay) or args.rejoin_delay < 0:
+        parser.error("rejoin-delay must be a non-negative finite number")
+    if not math.isfinite(args.invite_cooldown) or args.invite_cooldown < 0:
+        parser.error("invite-cooldown must be a non-negative finite number")
+    if not math.isfinite(args.rejoin_max_attempts) or args.rejoin_max_attempts < 0 \
+            or int(args.rejoin_max_attempts) != args.rejoin_max_attempts:
+        parser.error("rejoin-max-attempts must be a non-negative integer")
+    args.rejoin_max_attempts = int(args.rejoin_max_attempts)
     for name in ("server", "nick", "username", "realname", "listen_host", "client_host"):
         value = getattr(args, name)
         if not value or any(c in value for c in "\r\n\x00"):
@@ -1382,6 +1671,8 @@ def run(args, instance):
         ", ".join(args.channel) if args.channel else "(none)",
     )
     LOG.info("HUB forwarding %s", "enabled" if args.use_hub else "disabled")
+    if getattr(args, "auto", None):
+        LOG.info("Automatic BOT features enabled: %s", ", ".join(args.auto))
     log_config_info(LOG, args)
     async def run_irc():
         loop = asyncio.get_running_loop()

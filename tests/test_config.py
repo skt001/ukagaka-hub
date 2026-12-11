@@ -162,6 +162,39 @@ timeout = 4.5
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             irc.parse_args([])
 
+    def test_auto_features_default_off_cli_replaces_config_and_invalid_values_fail(self):
+        args = irc.parse_args([])
+        self.assertEqual(args.auto, [])
+        self.assertEqual(
+            (args.rejoin_delay, args.rejoin_max_attempts, args.invite_cooldown), (10, 5, 60))
+
+        self.path.write_text(
+            '[irc]\nauto = ["rejoin", "op"]\nrejoin_delay = 3\n'
+            'rejoin_max_attempts = 2\ninvite_cooldown = 7\n', encoding="utf-8")
+        args = irc.parse_args([])
+        self.assertEqual(args.auto, ["rejoin", "op"])
+        self.assertEqual(
+            (args.rejoin_delay, args.rejoin_max_attempts, args.invite_cooldown), (3, 2, 7))
+        # Any --auto on the command line replaces the config list wholesale.
+        self.assertEqual(irc.parse_args(["--auto", "join-invite"]).auto, ["join-invite"])
+        self.assertEqual(irc.parse_args(["--auto", "op", "--auto", "rejoin"]).auto,
+                         ["op", "rejoin"])
+        self.assertEqual(irc.parse_args(["--auto", "op", "--auto", "op"]).auto, ["op"])
+
+        for config in ('[irc]\nauto = ["bogus"]\n', '[irc]\nauto = [1]\n', '[irc]\nauto = "rejoin"\n',
+                       '[irc]\nrejoin_delay = -1\n', '[irc]\ninvite_cooldown = -0.5\n',
+                       '[irc]\nrejoin_max_attempts = -1\n', '[irc]\nrejoin_max_attempts = 2.5\n'):
+            self.path.write_text(config, encoding="utf-8")
+            with self.subTest(config=config.strip()), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                irc.parse_args([])
+        self.path.unlink()
+        for argv in (["--auto", "bogus"], ["--auto", "all"], ["--rejoin-delay", "-1"],
+                     ["--invite-cooldown", "-1"], ["--rejoin-max-attempts", "-1"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                irc.parse_args(argv)
+
     def test_unconfigured_start_logs_connection_settings(self):
         with patch.object(sys, "argv", ["irc.py"]), \
              patch.object(irc.IRC, "run", new=lambda self: None), \

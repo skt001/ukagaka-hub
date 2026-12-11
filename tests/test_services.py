@@ -6,6 +6,7 @@ import io
 import importlib.util
 import json
 import logging
+import os
 import sys
 import socket
 import socketserver
@@ -741,6 +742,55 @@ class ServiceTests(unittest.TestCase):
 
 
 class IRCTests(unittest.IsolatedAsyncioTestCase):
+    def _auto_bot(self, auto, channels=("#test",), narutors=(), **overrides):
+        values = dict(nick="bot", username="test", use_hub=False,
+                      hub_url="http://127.0.0.1:1", hub_timeout=1,
+                      channel=list(channels), away_timeout=30,
+                      auto=list(auto), rejoin_delay=0, rejoin_max_attempts=5,
+                      invite_cooldown=60)
+        values.update(overrides)
+        bot = irc.IRC(SimpleNamespace(**values))
+        bot.narutors = list(narutors)
+        bot.registered = True
+        sent = []
+
+        async def send_upstream(line):
+            sent.append(line)
+        bot.send_upstream = send_upstream
+        return bot, sent
+
+    async def _wait_until(self, predicate):
+        for _ in range(100):
+            if predicate():
+                return
+            await asyncio.sleep(0.02)
+        self.fail("condition was not met in time")
+
+    async def _cancel_rejoins(self, bot):
+        for task in list(bot._rejoin_tasks.values()):
+            task.cancel()
+        if bot._rejoin_tasks:
+            await asyncio.gather(*bot._rejoin_tasks.values(), return_exceptions=True)
+
+    def _fake_client(self, bot):
+        class FakeWriter:
+            def __init__(self):
+                self.sent = []
+                self.transport = self
+
+            def get_write_buffer_size(self):
+                return 0
+
+            def write(self, data):
+                self.sent.append(data)
+
+            def close(self):
+                pass
+
+        writer = FakeWriter()
+        bot.clients.add(writer)
+        return writer
+
     async def test_disabled_hub_does_not_enqueue_incoming_or_own_events(self):
         args = SimpleNamespace(nick="bot", username="test", use_hub=False,
                                hub_url="http://127.0.0.1:1", hub_timeout=1)
@@ -1201,6 +1251,179 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
             await writer.wait_closed()
             server.close()
             await server.wait_closed()
+
+    async def test_auto_op_only_for_trusted_joiner_when_bot_is_op(self):
+        bot, sent = self._auto_bot(["op"], narutors=["alice", "carol", "dave"])
+        client = self._fake_client(bot)
+        await bot.handle_upstream(":bot!u@host JOIN :#test")
+        await bot.handle_upstream(":server 353 bot = #test :@bot")
+        await bot.handle_upstream(":Alice!u@host JOIN :#test")
+        self.assertEqual(sent, ["MODE #test +o Alice"])
+        self.assertTrue(any(b"JOIN" in data and b"Alice" in data for data in client.sent))
+        await bot.handle_upstream(":bob!u@host JOIN :#test")
+        self.assertEqual(sent, ["MODE #test +o Alice"])
+        await bot.handle_upstream(":carol!u@host JOIN :#test")
+        self.assertEqual(sent[-1], "MODE #test +o carol")
+        await bot.handle_upstream(":server MODE #test +o carol")
+        await bot.handle_upstream(":carol!u@host JOIN :#test")
+        self.assertEqual(sent.count("MODE #test +o carol"), 1)
+        await bot.handle_upstream(":bot!u@host JOIN :#other")
+        await bot.handle_upstream(":server 353 bot = #other :bot dave")
+        await bot.handle_upstream(":dave!u@host JOIN :#other")
+        self.assertNotIn("MODE #other +o dave", sent)
+
+        disabled, disabled_sent = self._auto_bot([], narutors=["alice"])
+        await disabled.handle_upstream(":bot!u@host JOIN :#test")
+        await disabled.handle_upstream(":server 353 bot = #test :@bot")
+        await disabled.handle_upstream(":alice!u@host JOIN :#test")
+        self.assertEqual(disabled_sent, [])
+
+    async def test_auto_join_invite_trusted_only_with_cooldown_and_broadcast(self):
+        bot, sent = self._auto_bot(["join-invite"], channels=("#cfg",),
+                                   narutors=["alice"], invite_cooldown=60)
+        client = self._fake_client(bot)
+        await bot.handle_upstream(":alice!u@host INVITE bot :#new")
+        self.assertEqual(sent, ["JOIN #new"])
+        self.assertTrue(any(b"INVITE" in data for data in client.sent))
+        self.assertIn(bot.fold("#new"), bot.own_pending_joins)
+        await bot.handle_upstream(":alice!u@host INVITE bot :#new")
+        await bot.handle_upstream(":bob!u@host INVITE bot :#other")
+        self.assertEqual(sent, ["JOIN #new"])
+        await bot.handle_upstream(":server 474 bot #new :banned")
+        self.assertNotIn(bot.fold("#new"), bot.own_pending_joins)
+        await bot.handle_upstream(":alice!u@host INVITE bot :#new")
+        self.assertEqual(sent, ["JOIN #new"])
+        key = bot.fold("#new")
+        channel, moment = bot._invite_attempts[key]
+        bot._invite_attempts[key] = (channel, moment - 61)
+        await bot.handle_upstream(":alice!u@host INVITE bot :#new")
+        self.assertEqual(sent, ["JOIN #new", "JOIN #new"])
+        await bot.handle_upstream(":bot!u@host JOIN :#new")
+        channel, moment = bot._invite_attempts[key]
+        bot._invite_attempts[key] = (channel, moment - 61)
+        await bot.handle_upstream(":alice!u@host INVITE bot :#new")
+        self.assertEqual(sent, ["JOIN #new", "JOIN #new"])
+
+        disabled, disabled_sent = self._auto_bot([], narutors=["alice"])
+        await disabled.handle_upstream(":alice!u@host INVITE bot :#new")
+        self.assertEqual(disabled_sent, [])
+
+    async def test_auto_rejoin_only_config_channel_after_kick(self):
+        bot, sent = self._auto_bot(["rejoin"], channels=("#cfg",))
+        try:
+            await bot.handle_upstream(":bot!u@host JOIN :#cfg")
+            await bot.handle_upstream(":bot!u@host JOIN :#side")
+            await bot.handle_upstream(":op!u@host KICK #side bot :bye")
+            await asyncio.sleep(0.05)
+            self.assertEqual(sent, [])
+            await bot.handle_upstream(":op!u@host KICK #cfg bot :bye")
+            await self._wait_until(lambda: "JOIN #cfg" in sent)
+            await bot.handle_upstream(":bot!u@host JOIN :#cfg")
+            await self._wait_until(lambda: not bot._rejoin_tasks)
+            await asyncio.sleep(0.03)
+            self.assertEqual(sent.count("JOIN #cfg"), 1)
+            await bot.handle_upstream(":bot!u@host PART #cfg :bye")
+            await asyncio.sleep(0.05)
+            self.assertEqual(sent.count("JOIN #cfg"), 1)
+            await bot.handle_upstream(":bot!u@host JOIN :#cfg")
+            await bot.handle_upstream(":alice!u@host JOIN :#cfg")
+            await bot.handle_upstream(":op!u@host KICK #cfg alice :bye")
+            await asyncio.sleep(0.05)
+            self.assertEqual(sent.count("JOIN #cfg"), 1)
+        finally:
+            await self._cancel_rejoins(bot)
+
+    async def test_auto_rejoin_stops_after_max_failed_attempts(self):
+        bot, sent = self._auto_bot(["rejoin"], channels=("#cfg",), rejoin_max_attempts=2)
+        try:
+            await bot.handle_upstream(":bot!u@host JOIN :#cfg")
+            with self.assertLogs("irc", level="WARNING") as logs:
+                await bot.handle_upstream(":op!u@host KICK #cfg bot :bye")
+                await self._wait_until(lambda: sent.count("JOIN #cfg") == 1)
+                await bot.handle_upstream(":server 474 bot #cfg :banned")
+                await self._wait_until(lambda: sent.count("JOIN #cfg") == 2)
+                await bot.handle_upstream(":server 474 bot #cfg :banned")
+                await self._wait_until(lambda: not bot._rejoin_tasks)
+                await asyncio.sleep(0.03)
+            self.assertEqual(sent.count("JOIN #cfg"), 2)
+            self.assertTrue(any("gave up" in message for message in logs.output))
+        finally:
+            await self._cancel_rejoins(bot)
+
+    async def test_auto_rejoin_attempts_are_shared_across_kicks(self):
+        bot, sent = self._auto_bot(["rejoin"], channels=("#cfg",), rejoin_max_attempts=2)
+        try:
+            await bot.handle_upstream(":bot!u@host JOIN :#cfg")
+            for expected in (1, 2):
+                await bot.handle_upstream(":op!u@host KICK #cfg bot :bye")
+                await self._wait_until(lambda: sent.count("JOIN #cfg") == expected)
+                await bot.handle_upstream(":bot!u@host JOIN :#cfg")
+                await self._wait_until(lambda: not bot._rejoin_tasks)
+            self.assertEqual(sent.count("JOIN #cfg"), 2)
+            with self.assertLogs("irc", level="WARNING") as logs:
+                await bot.handle_upstream(":op!u@host KICK #cfg bot :bye")
+            await asyncio.sleep(0.03)
+            self.assertEqual(sent.count("JOIN #cfg"), 2)
+            self.assertTrue(any("stopped after" in message for message in logs.output))
+        finally:
+            await self._cancel_rejoins(bot)
+
+    def test_narutors_parsing_ignores_comments_blanks_and_bad_lines(self):
+        with self.assertLogs("irc", level="WARNING") as logs:
+            names = irc.parse_narutors(
+                [" alice ", "", "# note", "  # indented", "bob\r",
+                 "bad nick", "bad\x01nick", "alice", "*"])
+        self.assertEqual(names, ["alice", "bob", "alice", "*"])
+        self.assertEqual(len(logs.output), 2)
+
+    def test_narutors_search_order_and_missing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_dir, work, home = root / "cfg", root / "work", root / "home"
+            for folder in (config_dir, work, home):
+                folder.mkdir()
+            (config_dir / ".narutors").write_text("fromconfig\n", encoding="utf-8")
+            (work / ".narutors").write_text("fromcwd\n", encoding="utf-8")
+            (home / ".narutors").write_text("fromhome\n", encoding="utf-8")
+            previous = os.getcwd()
+            os.chdir(work)
+            try:
+                with patch.dict(os.environ, {"HOME": str(home)}):
+                    config = str(config_dir / "settings.ukagaka")
+                    self.assertEqual(irc.load_narutors(config), ["fromconfig"])
+                    self.assertEqual(irc.load_narutors(None), ["fromcwd"])
+                    (work / ".narutors").unlink()
+                    self.assertEqual(irc.load_narutors(None), ["fromhome"])
+                    (home / ".narutors").unlink()
+                    with self.assertLogs("irc", level="WARNING") as logs:
+                        self.assertEqual(irc.load_narutors(None), [])
+                    self.assertTrue(any(".narutors" in message for message in logs.output))
+            finally:
+                os.chdir(previous)
+
+    def test_narutors_loaded_at_startup_only_when_needed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / ".narutors").write_text("alice\n", encoding="utf-8")
+            previous = os.getcwd()
+            os.chdir(work)
+            try:
+                common = dict(nick="bot", username="test", use_hub=False,
+                              hub_url="http://127.0.0.1:1", hub_timeout=1, channel=[])
+                rejoin_only = SimpleNamespace(auto=["rejoin"], **common)
+                self.assertEqual(irc.IRC(rejoin_only).narutors, [])
+                with_op = SimpleNamespace(auto=["op"], **common)
+                self.assertEqual(irc.IRC(with_op).narutors, ["alice"])
+            finally:
+                os.chdir(previous)
+
+    def test_trusted_matching_folds_with_current_casemapping(self):
+        bot, _ = self._auto_bot([], narutors=[r"Alice[\]"])
+        self.assertTrue(bot._trusted("alice{|}"))
+        self.assertFalse(bot._trusted(r"alice[]"))
+        bot.update_state("server", "005", ["bot", "CASEMAPPING=ascii", "supported"])
+        self.assertTrue(bot._trusted(r"alice[\]"))
+        self.assertFalse(bot._trusted("alice{|}"))
 
     async def test_hub_unavailable_does_not_stop_irc(self):
         args = SimpleNamespace(nick="bot", username="test", use_hub=True, hub_url="http://127.0.0.1:1", hub_timeout=0.2)
