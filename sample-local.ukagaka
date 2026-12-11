@@ -29,9 +29,9 @@ hub_timeout = 15
 connect_timeout = 15
 away_timeout = 30
 interval = 2
-# Automatic BOT features (all off unless listed). Names: rejoin, join-invite, op.
+# Automatic BOT features (all off unless listed). Names: rejoin, join-invite, op, op-retake.
 # Command line: --auto rejoin (repeatable); any --auto replaces this list.
-# auto = ["rejoin", "join-invite", "op"]
+# auto = ["rejoin", "join-invite", "op", "op-retake"]
 # rejoin_delay = 10
 # rejoin_max_attempts = 5
 # invite_cooldown = 60

@@ -11,6 +11,9 @@ order as the services: --config, ./.ukagaka, ~/.ukagaka), probes each
 configured address, reachability, reported status, and the log file to
 look at next. Exit code 0 means every probe answered with a running
 status; 1 means at least one did not; 2 means the config could not be read.
+
+This check always probes all four services, so in single-service use
+the services that are not running are reported as failures (exit 1).
 """
 
 import argparse

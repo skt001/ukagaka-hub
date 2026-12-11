@@ -60,7 +60,7 @@ IRC・HUB・SSTP・VOICEの4担当を同じ画面に起動します。リポジ�
 uv run helper/check.py
 ```
 
-4担当の `/health` とENGINEの `/version` を設定上の待ち受けで確認し、担当名・到達・状態・次に見るログを1画面に出します。すべて正常なら終了コード0、1つでも異常なら1です。Linux・WSLで起動中の担当を止めるには `bash helper/stop-services.sh`（担当を指定することもできます）を使います。
+4担当の `/health` とENGINEの `/version` を設定上の待ち受けで確認し、担当名・到達・状態・次に見るログを1画面に出します。すべて正常なら終了コード0、1つでも異常なら1です。単独利用では起動していない担当も異常として表示され終了コードが1になります。単独起動時は各担当の画面と `/health` で確認してください。Linux・WSLで起動中の担当を止めるには `bash helper/stop-services.sh`（担当を指定することもできます）を使います。
 
 ## LinuxのENGINEリンク
 

@@ -169,10 +169,10 @@ timeout = 4.5
             (args.rejoin_delay, args.rejoin_max_attempts, args.invite_cooldown), (10, 5, 60))
 
         self.path.write_text(
-            '[irc]\nauto = ["rejoin", "op"]\nrejoin_delay = 3\n'
+            '[irc]\nauto = ["rejoin", "op", "op-retake"]\nrejoin_delay = 3\n'
             'rejoin_max_attempts = 2\ninvite_cooldown = 7\n', encoding="utf-8")
         args = irc.parse_args([])
-        self.assertEqual(args.auto, ["rejoin", "op"])
+        self.assertEqual(args.auto, ["rejoin", "op", "op-retake"])
         self.assertEqual(
             (args.rejoin_delay, args.rejoin_max_attempts, args.invite_cooldown), (3, 2, 7))
         # Any --auto on the command line replaces the config list wholesale.
@@ -180,6 +180,7 @@ timeout = 4.5
         self.assertEqual(irc.parse_args(["--auto", "op", "--auto", "rejoin"]).auto,
                          ["op", "rejoin"])
         self.assertEqual(irc.parse_args(["--auto", "op", "--auto", "op"]).auto, ["op"])
+        self.assertEqual(irc.parse_args(["--auto", "op-retake"]).auto, ["op-retake"])
 
         for config in ('[irc]\nauto = ["bogus"]\n', '[irc]\nauto = [1]\n', '[irc]\nauto = "rejoin"\n',
                        '[irc]\nrejoin_delay = -1\n', '[irc]\ninvite_cooldown = -0.5\n',
@@ -335,6 +336,37 @@ timeout = 4.5
                                        "config_checked", "config_sections"}}
                 self.assertEqual(parsed["sample-local.ukagaka"],
                                  parsed["sample-lan.ukagaka"])
+
+    def test_standalone_samples_load_for_their_service(self):
+        cases = (
+            ("sample-irc.ukagaka", irc, "irc", {"use_hub": False}),
+            ("sample-sstp.ukagaka", sstp, "sstp",
+             {"use_target": True, "use_voice": False}),
+            ("sample-voice.ukagaka", voice, "voice", {}),
+        )
+        for name, module, section, flags in cases:
+            with self.subTest(sample=name):
+                with (ROOT / name).open("rb") as file:
+                    data = tomllib.load(file)
+                self.assertEqual(set(data), {section})
+                for key, value in data[section].items():
+                    if key in ("listen_host", "client_host"):
+                        self.assertEqual(value, "127.0.0.1", f"{section}.{key}")
+                args = module.parse_args(["--config", str(ROOT / name)])
+                self.assertEqual(args.listen_host, "127.0.0.1")
+                if hasattr(args, "client_host"):
+                    self.assertEqual(args.client_host, "127.0.0.1")
+                for key, value in flags.items():
+                    self.assertEqual(getattr(args, key), value, key)
+        sstp_args = sstp.parse_args(
+            ["--config", str(ROOT / "sample-sstp.ukagaka")])
+        self.assertEqual((sstp_args.target_host, sstp_args.target_port),
+                         ("127.0.0.1", 9821))
+        self.assertEqual((sstp_args.client_host, sstp_args.client_port),
+                         ("127.0.0.1", 9801))
+        voice_args = voice.parse_args(
+            ["--config", str(ROOT / "sample-voice.ukagaka")])
+        self.assertEqual((voice_args.main, voice_args.sub), (108, 3))
 
 
 if __name__ == "__main__":

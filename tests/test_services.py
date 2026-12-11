@@ -1278,6 +1278,84 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
         await disabled.handle_upstream(":alice!u@host JOIN :#test")
         self.assertEqual(disabled_sent, [])
 
+    async def _op_retake_join(self, bot, channel, names):
+        key = bot.fold(channel)
+        bot.own_pending_joins.add(key)
+        bot._pending_join_names[key] = channel
+        await bot.handle_upstream(f":bot!u@host JOIN :{channel}")
+        await bot.handle_upstream(f":server 353 bot = {channel} :{names}")
+
+    async def test_op_retake_once_per_solo_episode_after_part_and_quit(self):
+        bot, sent = self._auto_bot(["op-retake"], channels=("#cfg",))
+        await self._op_retake_join(bot, "#cfg", "bot alice carol")
+        await bot.handle_upstream(":server 366 bot #cfg :End of NAMES")
+        self.assertEqual(sent, [])
+        await bot.handle_upstream(":alice!u@host PART #cfg :bye")
+        self.assertEqual(sent, [])
+        await bot.handle_upstream(":carol!u@host QUIT :bye")
+        self.assertEqual(sent, ["PART #cfg", "JOIN #cfg"])
+        await bot.handle_upstream(":bot!u@host PART #cfg :bye")
+        await self._op_retake_join(bot, "#cfg", "bot")
+        await bot.handle_upstream(":server 366 bot #cfg :End of NAMES")
+        self.assertEqual(sent, ["PART #cfg", "JOIN #cfg"])
+        await bot.handle_upstream(":alice!u@host JOIN :#cfg")
+        await bot.handle_upstream(":alice!u@host PART #cfg :bye")
+        self.assertEqual(sent, ["PART #cfg", "JOIN #cfg", "PART #cfg", "JOIN #cfg"])
+
+    async def test_op_retake_triggers_on_kick_and_on_mode_loss_while_solo(self):
+        bot, sent = self._auto_bot(["op-retake"], channels=("#cfg",))
+        await self._op_retake_join(bot, "#cfg", "@bot alice")
+        await bot.handle_upstream(":server 366 bot #cfg :End of NAMES")
+        await bot.handle_upstream(":server MODE #cfg -o bot")
+        self.assertEqual(sent, [])
+        await bot.handle_upstream(":op!u@host KICK #cfg alice :bye")
+        self.assertEqual(sent, ["PART #cfg", "JOIN #cfg"])
+
+        bot, sent = self._auto_bot(["op-retake"], channels=("#cfg",))
+        await self._op_retake_join(bot, "#cfg", "@bot alice")
+        await bot.handle_upstream(":server 366 bot #cfg :End of NAMES")
+        await bot.handle_upstream(":alice!u@host PART #cfg :bye")
+        self.assertEqual(sent, [])
+        await bot.handle_upstream(":server MODE #cfg -o bot")
+        self.assertEqual(sent, ["PART #cfg", "JOIN #cfg"])
+
+    async def test_op_retake_waits_for_end_of_names(self):
+        bot, sent = self._auto_bot(["op-retake"], channels=("#cfg",))
+        await self._op_retake_join(bot, "#cfg", "bot alice")
+        await bot.handle_upstream(":alice!u@host PART #cfg :bye")
+        self.assertEqual(sent, [])
+        await bot.handle_upstream(":server 366 bot #cfg :End of NAMES")
+        self.assertEqual(sent, ["PART #cfg", "JOIN #cfg"])
+
+    async def test_op_retake_not_when_disabled_or_op_only_or_nonconfig_channel(self):
+        for auto in ([], ["op"]):
+            bot, sent = self._auto_bot(auto, channels=("#cfg",), narutors=["alice"])
+            await self._op_retake_join(bot, "#cfg", "bot alice")
+            await bot.handle_upstream(":server 366 bot #cfg :End of NAMES")
+            await bot.handle_upstream(":alice!u@host PART #cfg :bye")
+            self.assertEqual(sent, [], auto)
+
+        bot, sent = self._auto_bot(["op-retake"], channels=("#cfg",))
+        await self._op_retake_join(bot, "#other", "bot alice")
+        await bot.handle_upstream(":server 366 bot #other :End of NAMES")
+        await bot.handle_upstream(":alice!u@host PART #other :bye")
+        self.assertEqual(sent, [])
+
+    async def test_op_retake_failed_rejoin_is_not_retried_in_same_solo_episode(self):
+        bot, sent = self._auto_bot(["op-retake"], channels=("#cfg",))
+        await self._op_retake_join(bot, "#cfg", "bot alice")
+        await bot.handle_upstream(":server 366 bot #cfg :End of NAMES")
+        await bot.handle_upstream(":alice!u@host PART #cfg :bye")
+        self.assertEqual(sent, ["PART #cfg", "JOIN #cfg"])
+        await bot.handle_upstream(":bot!u@host PART #cfg :bye")
+        await bot.handle_upstream(":server 474 bot #cfg :banned")
+        await self._op_retake_join(bot, "#cfg", "bot")
+        await bot.handle_upstream(":server 366 bot #cfg :End of NAMES")
+        self.assertEqual(sent, ["PART #cfg", "JOIN #cfg"])
+        await bot.handle_upstream(":alice!u@host JOIN :#cfg")
+        await bot.handle_upstream(":alice!u@host PART #cfg :bye")
+        self.assertEqual(sent, ["PART #cfg", "JOIN #cfg", "PART #cfg", "JOIN #cfg"])
+
     async def test_auto_join_invite_trusted_only_with_cooldown_and_broadcast(self):
         bot, sent = self._auto_bot(["join-invite"], channels=("#cfg",),
                                    narutors=["alice"], invite_cooldown=60)
@@ -1412,6 +1490,8 @@ class IRCTests(unittest.IsolatedAsyncioTestCase):
                               hub_url="http://127.0.0.1:1", hub_timeout=1, channel=[])
                 rejoin_only = SimpleNamespace(auto=["rejoin"], **common)
                 self.assertEqual(irc.IRC(rejoin_only).narutors, [])
+                op_retake_only = SimpleNamespace(auto=["op-retake"], **common)
+                self.assertEqual(irc.IRC(op_retake_only).narutors, [])
                 with_op = SimpleNamespace(auto=["op"], **common)
                 self.assertEqual(irc.IRC(with_op).narutors, ["alice"])
             finally:

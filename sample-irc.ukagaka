@@ -1,0 +1,40 @@
+# TOML: omit any setting to use its built-in default.
+# IRC担当を単独で使う場合のサンプルです（sample-irc.ukagaka）。
+# [irc] 節だけで構成しています。担当は自分の節しか読みません。
+# use_hub = false のため、表示と読み上げは発生しません。
+# 残る機能は上流接続とローカル口とチャット画面とチャンネルログです。
+# 待ち受けは 127.0.0.1 に絞っています。LANで使う場合は
+# client_host と listen_host を変更してください（認証はありません）。
+# 使い方の手順は README の「担当を単独で使う」を参照してください。
+[irc]
+# Forward IRC events to the HUB service.
+use_hub = false
+server = "dh.ircnet.ne.jp"
+port = 6697
+tls = true
+# If nick is omitted, a random one is generated at startup.
+# nick = "uka_hub"
+username = "Ukagaka_HUB"
+realname = "Ukagaka HUB"
+channel = ["#ukagaka-hub"]
+# password_env = "IRC_PASSWORD"
+# SASL is used when sasl_password_env names an environment variable holding the account password.
+# sasl_account = "uka_hub"
+# sasl_password_env = "IRC_SASL_PASSWORD"
+client_host = "127.0.0.1"
+client_port = 16667
+listen_host = "127.0.0.1"
+listen_port = 8091
+hub_url = "http://127.0.0.1:8090"
+hub_timeout = 15
+connect_timeout = 15
+away_timeout = 30
+interval = 2
+# Automatic BOT features (all off unless listed). Names: rejoin, join-invite, op, op-retake.
+# Command line: --auto rejoin (repeatable); any --auto replaces this list.
+# auto = ["rejoin", "join-invite", "op", "op-retake"]
+# rejoin_delay = 10
+# rejoin_max_attempts = 5
+# invite_cooldown = 60
+# op and join-invite read trusted nicks (one per line) from .narutors in the
+# config file directory, then the current directory, then the home directory.

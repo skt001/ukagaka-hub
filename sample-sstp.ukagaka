@@ -1,0 +1,25 @@
+# TOML: omit any setting to use its built-in default.
+# SSTP担当を単独で表示だけに使う場合のサンプルです（sample-sstp.ukagaka）。
+# [sstp] 節だけで構成しています。担当は自分の節しか読みません。
+# use_voice = false のため、読み上げは行いません。
+# 音声だけに切り替える場合は use_target = false と use_voice = true にし、
+# VOICE担当を別に起動して voice_url を確認してください。
+# 待ち受けは 127.0.0.1 に絞っています。LANで使う場合は
+# listen_host と client_host を変更してください（認証はありません）。
+# 使い方の手順は README の「担当を単独で使う」を参照してください。
+[sstp]
+# Send scripts to the SSTP target and/or text to the VOICEVOX service.
+use_target = true
+use_voice = false
+listen_host = "127.0.0.1"
+listen_port = 8092
+target_host = "127.0.0.1"
+target_port = 9821
+# Accept SSTP SEND requests from this machine only (no authentication).
+client_host = "127.0.0.1"
+client_port = 9801
+client_timeout = 5
+voice_url = "http://127.0.0.1:8093"
+sender = "UkagakaHub"
+charset = "UTF-8"
+timeout = 5

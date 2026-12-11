@@ -48,7 +48,7 @@ SERVER_TAG_EXTRA = 4096
 DM_PER_PEER_LIMIT = 100
 DM_TOTAL_LIMIT = 500
 AWAY_PENDING_TIMEOUT = 30
-AUTO_FEATURES = ("rejoin", "join-invite", "op")
+AUTO_FEATURES = ("rejoin", "join-invite", "op", "op-retake")
 NARUTORS_NAME = ".narutors"
 REJOIN_MAX_DELAY = 300
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
@@ -430,6 +430,8 @@ class IRC:
         self._invite_attempts = {}
         self._rejoin_tasks = {}
         self._rejoin_attempts = {}
+        self._op_retake_attempts = set()
+        self._op_retake_pending = set()
         self._join_waiters = {}
         auto = getattr(args, "auto", None) or []
         self.narutors = (load_narutors(getattr(args, "config_path", None))
@@ -503,6 +505,8 @@ class IRC:
         rejoin_names = {}
         tracked = (set(getattr(self, "_rejoin_attempts", {}))
                    | set(getattr(self, "_rejoin_tasks", {}))
+                   | set(getattr(self, "_op_retake_attempts", set()))
+                   | set(getattr(self, "_op_retake_pending", set()))
                    | set(getattr(self, "_join_waiters", {})))
         for key in tracked:
             raw = getattr(self, "_pending_join_names", {}).get(key)
@@ -551,6 +555,12 @@ class IRC:
         self._join_waiters = {irc_fold(rejoin_names[key], new): value
                               for key, value in getattr(self, "_join_waiters", {}).items()
                               if key in rejoin_names}
+        self._op_retake_attempts = {irc_fold(rejoin_names[key], new)
+                                    for key in getattr(self, "_op_retake_attempts", set())
+                                    if key in rejoin_names}
+        self._op_retake_pending = {irc_fold(rejoin_names[key], new)
+                                   for key in getattr(self, "_op_retake_pending", set())
+                                   if key in rejoin_names}
 
     async def send_upstream(self, line):
         if "\r" in line or "\n" in line or "\x00" in line:
@@ -1090,6 +1100,53 @@ class IRC:
         except (OSError, ValueError) as error:
             LOG.warning("Automatic op for %s in %s could not be sent: %s", joiner, channel, error)
 
+    async def _maybe_op_retake(self, channel):
+        if not self._auto_enabled("op-retake"):
+            return
+        if not channel or not self._is_channel(channel):
+            return
+        matched = next((name for name in (getattr(self.args, "channel", None) or [])
+                        if self.fold(name) == self.fold(channel)), None)
+        if matched is None:
+            return
+        key = self.fold(matched)
+        attempts = getattr(self, "_op_retake_attempts", None)
+        if attempts is None:
+            attempts = self._op_retake_attempts = set()
+        pending = getattr(self, "_op_retake_pending", None)
+        if pending is None:
+            pending = self._op_retake_pending = set()
+        if key not in self.joined:
+            if key not in pending:
+                attempts.discard(key)
+            return
+        if key in self.own_names:
+            return
+        members = self.members.get(key, {})
+        bot_key = self.fold(self.nick)
+        if bot_key not in members:
+            return
+        if any(folded != bot_key for folded in members):
+            attempts.discard(key)
+            return
+        if "o" in self.member_modes.get(key, {}).get(bot_key, set()):
+            attempts.discard(key)
+            return
+        if key in attempts:
+            return
+        attempts.add(key)
+        pending.add(key)
+        try:
+            await self.send_upstream(f"PART {matched}")
+            await self._send_join(matched)
+        except (OSError, ValueError) as error:
+            pending.discard(key)
+            self.own_pending_joins.discard(key)
+            self._pending_join_names.pop(key, None)
+            LOG.warning("Automatic op retake in %s could not be sent: %s", matched, error)
+            return
+        LOG.info("Retaking op in %s: left and rejoined as the only member", matched)
+
     async def _bot_business(self, prefix, command, params):
         try:
             speaker = prefix.split("!", 1)[0]
@@ -1100,6 +1157,20 @@ class IRC:
                 await self._maybe_join_invite(speaker, params[1])
             elif command == "JOIN" and params:
                 await self._maybe_auto_op(speaker, params[0])
+            if command == "JOIN" and params \
+                    and self.fold(speaker) != self.fold(self.nick):
+                await self._maybe_op_retake(params[0])
+            elif command == "PART" and params:
+                await self._maybe_op_retake(params[0])
+            elif command == "QUIT":
+                for channel in list(self.joined.values()):
+                    await self._maybe_op_retake(channel)
+            elif command == "KICK" and params:
+                await self._maybe_op_retake(params[0])
+            elif command == "MODE" and params and self._is_channel(params[0]):
+                await self._maybe_op_retake(params[0])
+            elif command == "366" and len(params) >= 2:
+                await self._maybe_op_retake(params[1])
         except (OSError, ValueError) as error:
             LOG.warning("Automatic BOT feature failed for %s: %s", command, error)
 
@@ -1208,17 +1279,24 @@ class IRC:
                 self.own_pending_joins.discard(key)
                 self._pending_join_names.pop(key, None)
                 self.own_names.add(key)
+                pending_retake = getattr(self, "_op_retake_pending", None)
+                if pending_retake is not None:
+                    pending_retake.discard(key)
                 self._resolve_join_waiter(key, True)
         if command == "353" and len(params) >= 4 and self.fold(params[2]) in self.own_names:
             return
         if command == "366" and len(params) >= 2 and self.fold(params[1]) in self.own_names:
             self.own_names.discard(self.fold(params[1]))
+            await self._maybe_op_retake(params[1])
             return
         if command in ("403", "405", "471", "473", "474", "475") and len(params) >= 2 \
                 and self.fold(params[1]) in self.own_pending_joins:
             failed_key = self.fold(params[1])
             self.own_pending_joins.discard(failed_key)
             self._pending_join_names.pop(failed_key, None)
+            pending_retake = getattr(self, "_op_retake_pending", None)
+            if pending_retake is not None:
+                pending_retake.discard(failed_key)
             self._resolve_join_waiter(failed_key, False)
             return
         if command in ("305", "306") and self.own_away_pending:
@@ -1334,6 +1412,8 @@ class IRC:
                     await asyncio.gather(*self._rejoin_tasks.values(), return_exceptions=True)
                 self._rejoin_tasks.clear()
                 self._rejoin_attempts.clear()
+                self._op_retake_attempts.clear()
+                self._op_retake_pending.clear()
                 self._invite_attempts.clear()
                 self._join_waiters.clear()
                 self._pending_join_names.clear()
@@ -1560,7 +1640,7 @@ def parse_args(argv=None):
     parser.add_argument("--realname")
     parser.add_argument("--channel", action="append")
     parser.add_argument("--auto", action="append", choices=AUTO_FEATURES, metavar="NAME",
-                        help="enable an automatic BOT feature (repeatable): rejoin, join-invite or op; "
+                        help="enable an automatic BOT feature (repeatable): rejoin, join-invite, op or op-retake; "
                              "any --auto replaces the [irc] auto list, it does not add to it")
     parser.add_argument("--rejoin-delay", type=float,
                         help="seconds before the first automatic rejoin after a KICK (default: 10)")

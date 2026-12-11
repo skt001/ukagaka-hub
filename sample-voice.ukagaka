@@ -1,0 +1,20 @@
+# TOML: omit any setting to use its built-in default.
+# VOICE担当を単独で使う場合のサンプルです（sample-voice.ukagaka）。
+# [voice] 節だけで構成しています。担当は自分の節しか読みません。
+# VOICEVOX ENGINE と音声プレーヤーが必要です。
+# テキストは HTTP の /v1/send か平文ファイルで直接投入します。
+# 待ち受けは 127.0.0.1 に絞っています。LANで使う場合は
+# listen_host を変更してください（認証はありません）。
+# 使い方の手順は README の「担当を単独で使う」を参照してください。
+[voice]
+listen_host = "127.0.0.1"
+listen_port = 8093
+engine = "http://127.0.0.1:50021"
+player = "auto"
+main = 108
+sub = 3
+interval = 1.0
+player_timeout = 600
+engine_timeout = 120
+keep_voice_file = false
+convert_to_mp3 = false
