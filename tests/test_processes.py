@@ -233,7 +233,7 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         root = self.deployment()
         http_port, client_port = available_ports(2)
         (root / ".ukagaka").write_text(
-            f"[sstp]\nuse_target = false\nuse_voice = false\n"
+            f"[sstp]\nuse_target = false\nuse_hub = false\n"
             f"listen_port = {http_port}\nclient_port = {client_port}\n",
             encoding="utf-8",
         )
@@ -498,7 +498,9 @@ client_port = {sstp_client_port}
             for process in reversed(processes):
                 if process.returncode is None:
                     process.terminate()
-                await asyncio.wait_for(process.wait(), 5)
+                # IRC shutdown waits up to 3s for the upstream QUIT reply
+                # (irc.py quit_upstream), so 5s flakes under load.
+                await asyncio.wait_for(process.wait(), 20)
             if irc_process is not None and upstream_joined.is_set():
                 await asyncio.wait_for(upstream_done.wait(), 3)
             irc_server.close()

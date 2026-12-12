@@ -27,6 +27,7 @@ listen_host = "127.0.0.1"
 listen_port = 8091
 hub_url = "http://127.0.0.1:8090"
 hub_timeout = 15
+command_timeout = 10
 connect_timeout = 15
 away_timeout = 30
 interval = 2

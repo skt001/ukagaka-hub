@@ -48,6 +48,50 @@ class HelperTests(unittest.TestCase):
                 self.assertIn('# requires-python = ">=3.11"', head)
                 self.assertIn("# dependencies = []", head)
 
+    def test_config_preparation_batch_offers_both_scenes(self):
+        batch = (ROOT / "helper" / "windows" / "設定ファイルを用意する.bat").read_text(
+            encoding="utf-8")
+        self.assertIn("sample-local", batch)
+        self.assertIn("sample-lan", batch)
+        self.assertIn('set "SRC=sample-local.ukagaka"', batch)
+        self.assertIn('set "SRC=sample-lan.ukagaka"', batch)
+        self.assertTrue((ROOT / "sample-local.ukagaka").is_file())
+        self.assertTrue((ROOT / "sample-lan.ukagaka").is_file())
+
+    def test_overall_admin_batch_avoids_japanese_path_literal(self):
+        batch = ROOT / "helper" / "windows" / "全体管理画面を開く.bat"
+        data = batch.read_bytes()
+        self.assertTrue(all(byte < 128 for byte in data))
+        self.assertIn(b"\r\n", data)
+        self.assertEqual(data.count(b"\n"), data.count(b"\r\n"))
+        text = data.decode("ascii")
+        self.assertIn("*.html", text)
+        self.assertIn("pause", text)
+        self.assertTrue((ROOT / "helper" / "全体管理画面.html").is_file())
+
+    def test_management_pages_put_public_entrances_on_top(self):
+        sstp_page = (ROOT / "services" / "sstp" / "web" / "index.html").read_text(
+            encoding="utf-8")
+        self.assertIn("POST /v1/events", sstp_page)
+        self.assertIn('id="send-sender"', sstp_page)
+        self.assertIn('id="send-value"', sstp_page)
+        self.assertNotIn("平文ファイルを投入する（互換・制限環境用）", sstp_page)
+        hub_page = (ROOT / "services" / "hub" / "web" / "index.html").read_text(
+            encoding="utf-8")
+        self.assertIn('id="sstp-event"', hub_page)
+        self.assertIn('id="sstp-event-value"', hub_page)
+        ui = (ROOT / "common" / "web_ui.js").read_text(encoding="utf-8")
+        self.assertIn('"/v1/events"', ui)
+        self.assertIn('"/v1/events/sstp"', ui)
+        self.assertNotIn("通常は上のAPI送信が正経路で、ここへのJSON追記は互換", ui)
+
+    def test_sstp_page_states_that_voice_requires_hub(self):
+        page = (ROOT / "services" / "sstp" / "web" / "index.html").read_text(
+            encoding="utf-8")
+        self.assertIn("ゴースト送信先だけに送ります", page)
+        self.assertIn("VOICE担当とIRC担当には届きません", page)
+        self.assertNotIn("通常の送信はこのAPIが正経路です", page)
+
     @unittest.skipIf(os.name == "nt", "requires Linux or WSL")
     def test_linux_launcher_stops_all_services_on_interrupt_or_failure(self):
         for failure in (False, True):

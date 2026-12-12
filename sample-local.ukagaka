@@ -5,6 +5,7 @@
 # ポート・連携先URL・話者IDなど待ち受け以外の項目は sample-lan.ukagaka と同じです。
 # コードの組み込み既定値は変わりません（既定の待ち受けは 0.0.0.0 です）。
 # 別の端末からも使う場合は sample-lan.ukagaka を使ってください。
+# 組み込み既定では連携が全部有効です（認証はありません）。
 [irc]
 # Forward IRC events to the HUB service.
 use_hub = true
@@ -26,6 +27,7 @@ listen_host = "127.0.0.1"
 listen_port = 8091
 hub_url = "http://127.0.0.1:8090"
 hub_timeout = 15
+command_timeout = 10
 connect_timeout = 15
 away_timeout = 30
 interval = 2
@@ -39,19 +41,30 @@ interval = 2
 # config file directory, then the current directory, then the home directory.
 
 [hub]
-# Forward HUB requests to the SSTP service.
+# Route events to the SSTP, VOICE and IRC services.
 use_sstp = true
+use_voice = true
+use_irc = true
 # Include incoming private IRC messages.
 forward_private = true
 listen_host = "127.0.0.1"
 listen_port = 8090
 sstp_url = "http://127.0.0.1:8092"
-timeout = 10
+voice_url = "http://127.0.0.1:8093"
+# Model IDs used for script scopes 0 and 1 when HUB delivers to voice.
+voice_scope_0 = 108
+voice_scope_1 = 3
+irc_url = "http://127.0.0.1:8091"
+irc_target = "#ukagaka-hub"
+# IRC display for SSTP events: plain adds the speaker number, raw sends the script as-is.
+irc_mode = "plain"
+irc_interval = 1.0
+timeout = 15
 
 [sstp]
-# Send scripts to the SSTP target and/or text to the VOICEVOX service.
+# Send scripts to the SSTP target; forward TCP input to the HUB service.
 use_target = true
-use_voice = true
+use_hub = true
 listen_host = "127.0.0.1"
 listen_port = 8092
 target_host = "127.0.0.1"
@@ -60,7 +73,7 @@ target_port = 9821
 client_host = "127.0.0.1"
 client_port = 9801
 client_timeout = 5
-voice_url = "http://127.0.0.1:8093"
+hub_url = "http://127.0.0.1:8090"
 sender = "UkagakaHub"
 charset = "UTF-8"
 timeout = 5
@@ -70,8 +83,7 @@ listen_host = "127.0.0.1"
 listen_port = 8093
 engine = "http://127.0.0.1:50021"
 player = "auto"
-main = 108
-sub = 3
+default_model_id = 108
 interval = 1.0
 player_timeout = 600
 engine_timeout = 120

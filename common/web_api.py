@@ -362,13 +362,26 @@ def escape_controls(text):
 
 
 def note_health(server, ok, error=None):
-    """Remember the latest peer-delivery outcome for /health."""
+    """Remember peer-delivery outcomes for /health.
+
+    The latest success and failure stamps stay side by side, so a success
+    never hides an earlier failure. Cumulative counts are kept as well:
+    a failed delivery is dropped without retry, and the failure count
+    is how many deliveries have been dropped, even when the most recent
+    delivery succeeded.
+    """
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    if ok:
-        server.health_last_ok = stamp
-    else:
-        server.health_last_error = stamp
-        server.health_last_error_text = str(error) if error is not None else None
+    lock = getattr(server, "health_lock", None)
+    if lock is None:
+        lock = server.health_lock = threading.Lock()
+    with lock:
+        if ok:
+            server.health_last_ok = stamp
+            server.health_success_count = getattr(server, "health_success_count", 0) + 1
+        else:
+            server.health_last_error = stamp
+            server.health_last_error_text = str(error) if error is not None else None
+            server.health_failure_count = getattr(server, "health_failure_count", 0) + 1
 
 
 def health_tail(server):
@@ -376,6 +389,8 @@ def health_tail(server):
         "last_success_at": getattr(server, "health_last_ok", None),
         "last_failure_at": getattr(server, "health_last_error", None),
         "last_failure": getattr(server, "health_last_error_text", None),
+        "success_count": getattr(server, "health_success_count", 0),
+        "failure_count": getattr(server, "health_failure_count", 0),
     }
 
 
@@ -640,9 +655,12 @@ class WebFiles:
 def configure_server(server, service):
     server.file_root = prepare(service)
     server.file_lock = threading.Lock()
+    server.health_lock = threading.Lock()
     server.health_last_ok = None
     server.health_last_error = None
     server.health_last_error_text = None
+    server.health_success_count = 0
+    server.health_failure_count = 0
 
 
 def log_web_ui(logger, server):

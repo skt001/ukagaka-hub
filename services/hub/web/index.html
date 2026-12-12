@@ -12,7 +12,7 @@
   <main>
     <section>
       <h2>テキストを送る</h2>
-      <p><code>POST /v1/send</code> — <code>api/send.txt</code> にJSONを1行追記します。通常の送信はこのAPIが正経路です。下のファイル操作で同じJSONを改行付きで追記しても同じキューに入りますが、こちらは互換のための副経路です。</p>
+      <p><code>POST /v1/send</code> — <code>api/send.txt</code> にJSONを1行追記します。通常の送信はこのAPIが正経路です。キュー処理はSSTP担当と、use_voiceが有効な場合はVOICE担当へ送ります。下のファイル操作で同じJSONを改行付きで追記しても同じキューに入りますが、こちらは互換のための副経路です。</p>
       <pre>curl -H 'Content-Type: application/json' -d '{"text":"こんにちは"}' http://127.0.0.1:8090/v1/send</pre>
       <label>テキスト<textarea id="send-value" rows="3"></textarea></label>
       <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
@@ -23,10 +23,18 @@
       <pre>{"nickname":"alice","target":"#channel","text":"hello","private":false,"own":false}</pre>
       <label>JSON<textarea id="event-value" rows="4">{"nickname":"alice","target":"#channel","text":"hello","private":false}</textarea></label>
       <button id="event">送信</button><pre id="event-result" aria-live="polite"></pre>
-      <p>各ファイルをポーリングし、SSTP担当に送信します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。SSTP担当への送信が無効ならAPIは503を返し、ファイルは処理せず保持します。処理失敗は <code>client.log</code> を確認してください。</p>
+      <p>各ファイルをポーリングし、SSTP担当とVOICE担当に送信します。IRC担当へは戻しません。HTTP 202はファイルへの受付を示し、送信成功を保証しません。SSTP担当とVOICE担当の両方が無効ならAPIは503を返し、ファイルは処理せず保持します。処理失敗は <code>client.log</code> を確認してください。</p>
+    </section>
+    <section>
+      <h2>SSTPイベント</h2>
+      <p><code>POST /v1/events/sstp</code> — <code>api/sstp_events.txt</code> にJSONを1行追記します。項目は <code>sender</code> と <code>script</code> だけです。SSTP担当、VOICE担当と、有効な場合はIRC担当に送信します。IRC担当への形は <code>irc_mode</code> で決めます。既定の <code>plain</code> は区間ごとに話者番号付きの平文行を送ります。<code>raw</code> はスクリプトをそのまま送るデバッグ用の形です。IRC送信の間隔は <code>irc_interval</code> で決めます。読み上げの話者はHUB担当が決めます。範囲の0は <code>voice_scope_0</code>、範囲の1は <code>voice_scope_1</code> に置き換えます。既定は108と3です。<code>\h[数字]</code> の数字は置き換えず、そのままモデルIDとして使います。</p>
+      <pre>{"sender":"alice","script":"\\0こんにちは\\e"}</pre>
+      <label>JSON<textarea id="sstp-event-value" rows="4">{"sender":"alice","script":"\\0こんにちは\\e"}</textarea></label>
+      <button id="sstp-event">送信</button><pre id="sstp-event-result" aria-live="polite"></pre>
+      <p>全ての送信先が無効ならAPIは503を返します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。</p>
     </section>
     <section id="files"></section>
-    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 稼働状態とキューの滞留。送信先の稼働は保証しません。</p></section>
+    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 稼働状態とキューの滞留と成功件数と失敗件数。送信先の稼働は保証しません。</p></section>
   </main>
 </body>
 </html>

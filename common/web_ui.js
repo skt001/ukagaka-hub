@@ -47,11 +47,25 @@ if (chip) {
 }
 
 byId("send").addEventListener("click", () => withBusy(byId("send"), async () => {
-  const key = {hub: "text", sstp: "script", voice: "text", irc: "line"}[service];
+  if (service === "sstp") {
+    await request("/v1/events", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        sender: byId("send-sender")?.value ?? "",
+        script: byId("send-value").value
+      })
+    }, byId("send-result"));
+    return;
+  }
+  const key = {hub: "text", voice: "text", irc: "line"}[service];
   const body = {[key]: byId("send-value").value};
   if (service === "voice") {
-    const direct = byId("voice-scope-id")?.value;
-    body.scope = direct ? Number(direct) : Number(byId("voice-scope").value);
+    const modelId = byId("voice-model-id")?.value;
+    if (!modelId || !Number.isInteger(Number(modelId)) || Number(modelId) < 0) {
+      byId("send-result").textContent = "モデルIDを0以上の整数で入力してください。";
+      return;
+    }
+    body.model_id = Number(modelId);
   }
   await request(service === "irc" ? "/v1/command" : "/v1/send", {
     method: "POST", headers: {"Content-Type": "application/json"},
@@ -65,6 +79,11 @@ if (service === "hub") {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: byId("event-value").value
     }, byId("event-result"))));
+  byId("sstp-event")?.addEventListener("click", () => withBusy(byId("sstp-event"), () =>
+    request("/v1/events/sstp", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: byId("sstp-event-value").value
+    }, byId("sstp-event-result"))));
 }
 
 if (service === "irc" || service === "sstp" || service === "voice") {
@@ -100,14 +119,19 @@ DELETE /files/api/ファイル名.txt  削除</pre>
 
 const examples = {
   hub: {file: "send.txt", body: {text: "こんにちは"}},
-  sstp: {file: "send.txt", body: {script: "\\0こんにちは\\e"}},
-  voice: {file: "send.txt", body: {text: "こんにちは", scope: 0}}
+  sstp: {file: "events.txt", body: {sender: "", script: "\\0こんにちは\\e"}},
+  voice: {file: "send.txt", body: {text: "こんにちは", model_id: 108}}
+};
+const queueHints = {
+  hub: "キューの例は「追記」を使います。これは上のAPIと同じキューへの互換の追記です。1件につきJSONを1行、末尾に改行が必要です。",
+  sstp: "キューの例は「追記」を使います。これは上の公開の入口POST /v1/eventsと同じeventsキューへの追記です。send.txtは受け渡しの口と同じキューで、ゴーストだけに届きます。1件につきJSONを1行、末尾に改行が必要です。",
+  voice: "キューの例は「追記」を使います。これは上のAPIと同じキューへの互換の追記です。1件につきJSONを1行、末尾に改行が必要です。"
 };
 if (examples[service]) {
   byId("file-name").value = examples[service].file;
   byId("file-value").value = JSON.stringify(examples[service].body) + "\n";
   const queueHint = document.createElement("p");
-  queueHint.textContent = "キューの例は「追記」を使います。通常は上のAPI送信が正経路で、ここへのJSON追記は互換のための副経路です。1件につきJSONを1行、末尾に改行が必要です。";
+  queueHint.textContent = queueHints[service];
   byId("file-result").after(queueHint);
 }
 const logHint = document.createElement("p");
@@ -121,11 +145,26 @@ function fileUrl() {
 
 function updateQueueHint() {
   const name = byId("file-name").value.split("/").pop();
-  const isQueue = ["send.txt", "events.txt", "command.txt"].includes(name);
-  byId("file-append").classList.toggle("primary", isQueue);
-  byId("file-queue-hint").textContent = isQueue
-    ? "このファイルはキューです。通常はAPI送信が正経路で、ここへの追記は互換のための副経路です。「追記」を使ってください。"
-    : "";
+  const hints = {
+    hub: {
+      "send.txt": "このファイルはキューです。上のPOST /v1/sendと同じキューへの互換の追記です。「追記」を使ってください。",
+      "events.txt": "このファイルはキューです。上のPOST /v1/events/ircと同じキューへの互換の追記です。「追記」を使ってください。",
+      "sstp_events.txt": "このファイルはキューです。上のPOST /v1/events/sstpと同じキューへの互換の追記です。「追記」を使ってください。"
+    },
+    sstp: {
+      "send.txt": "このファイルはキューです。受け渡しの口POST /v1/sendと同じキューで、ゴーストだけに届きます。読み上げには上の公開の入口POST /v1/eventsを使ってください。",
+      "events.txt": "このファイルはキューです。上の公開の入口POST /v1/eventsと同じキューへの追記です。use_hubが有効なときにHUB担当へ届きます。「追記」を使ってください。"
+    },
+    irc: {
+      "command.txt": "このファイルはキューです。上のPOST /v1/commandと同じ宛先へ非同期で届く互換の追記です。「追記」を使ってください。"
+    },
+    voice: {
+      "send.txt": "このファイルはキューです。上のPOST /v1/sendと同じキューへの互換の追記です。「追記」を使ってください。"
+    }
+  };
+  const hint = hints[service]?.[name] || "";
+  byId("file-append").classList.toggle("primary", Boolean(hint));
+  byId("file-queue-hint").textContent = hint;
 }
 
 async function refreshFileList() {

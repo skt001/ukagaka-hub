@@ -22,6 +22,11 @@
       <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
       <p>成功は送信を意味し、サーバーによる受理を保証しません。切断中は失敗し、再送しません。</p>
     </section>
+    <section>
+      <h2>発言専用の口</h2>
+      <p><code>POST /v1/send</code> — 宛先の <code>target</code> と本文の <code>text</code> だけを受け付け、PRIVMSGとして送ります。任意のIRC行は送れません。主にHUB担当がSSTP起源の出来事を届けるために使います。この口は出来事を作りません。参加していないチャンネル宛先は400を返します。未接続の場合は503を返します。本文の空白だけは拒否します。待ち時間は設定の command_timeout で決まります。既定は10秒です。</p>
+      <pre>curl -H 'Content-Type: application/json' -d '{"target":"#channel","text":"hello"}' http://127.0.0.1:8091/v1/send</pre>
+    </section>
     <hr class="sep">
     <section id="plain" class="legacy">
       <h2>平文ファイルを投入する（互換・制限環境用）</h2>
@@ -31,7 +36,7 @@
       <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
     </section>
     <section id="files"></section>
-    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 担当の稼働状態、上流接続、参加チャンネル、キューの滞留を含みます。</p></section>
+    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 担当の稼働状態、上流接続、参加チャンネル、キューの滞留、成功件数と失敗件数を含みます。</p></section>
   </main>
 </body>
 </html>

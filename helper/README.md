@@ -1,10 +1,10 @@
 # 補助ツール
 
-各ツールはリポジトリ内の `helper/` に置いたまま利用します。アプリ本体の設定は[トップのREADME](../README.md)を参照してください。
+各ツールはリポジトリ内の `helper/` に置いたまま利用します。アプリ本体の設定は[トップのREADME](../README.md)を参照してください。配送の規則の詳細はトップのREADMEの「しくみと配送の規則」にあります。
 
-WSL 2への外部アクセスは[WSLネットワークガイド](../docs/WSL-network.md)を参照してください。
+WSL 2への外部アクセスとPythonの準備のガイドは、このプロジェクトには含めていません。Pythonは3.11以上が必要です。
 
-uvやWindowsのPython Install Managerの導入は[Pythonの準備と起動方法](../docs/Python-setup.md)を参照してください。uvの導入には、WSLでは `helper/uv-install.sh`（公式インストーラーをダウンロードし、確認してから実行します）、Windowsでは `helper/windows/uvインストール.bat`（WinGetで導入します）も使えます。WSLのuvとWindowsのuvは別々に必要です。
+uvの導入には、WSLでは `helper/uv-install.sh`（公式インストーラーをダウンロードし、確認してから実行します）、Windowsでは `helper/windows/uvインストール.bat`（WinGetで導入します）も使えます。WSLのuvとWindowsのuvは別々に必要です。
 
 ## Windowsでまとめて起動
 

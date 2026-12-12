@@ -303,6 +303,19 @@ def process_text(server, file, stop):
     return True
 
 
+def _command_timeout(server):
+    """Seconds to wait for one local command or send request to reach upstream."""
+    bot = getattr(server, "bot", None)
+    for owner in (bot, server):
+        args = getattr(owner, "args", None)
+        value = getattr(args, "command_timeout", None)
+        if value is None:
+            value = getattr(owner, "command_timeout", None)
+        if value is not None:
+            return value
+    return 10
+
+
 def process_queued_command(server, body):
     if not isinstance(body, dict) or set(body) != {"line"} or not isinstance(body["line"], str):
         raise ValueError("expected an object containing only line")
@@ -313,10 +326,25 @@ def process_queued_command(server, body):
         coro.close()
         raise
     try:
-        future.result(timeout=10)
+        future.result(timeout=_command_timeout(server))
     except FutureTimeoutError as error:
         future.cancel()
         raise RuntimeError("IRC command timed out; delivery unknown") from error
+
+
+def validate_send_body(body):
+    if not isinstance(body, dict) or set(body) != {"target", "text"}:
+        raise ValueError("expected an object containing only target and text")
+    target, text = body["target"], body["text"]
+    if not isinstance(target, str) or not target or any(
+            char.isspace() or ord(char) < 32 or ord(char) == 127 for char in target):
+        raise ValueError("target must be a non-empty single target")
+    if not isinstance(text, str) or not text.strip() or any(
+            ord(char) < 32 or ord(char) == 127 for char in text):
+        raise ValueError("text must be a non-empty single line")
+    if len(f"PRIVMSG {target} :{text}\r\n".encode("utf-8")) > LINE_LIMIT:
+        raise ValueError("IRC line exceeds 512 bytes")
+    return target, text
 
 
 class Handler(WebFiles, BaseHTTPRequestHandler):
@@ -334,6 +362,7 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
                 "nick": bot.nick if bot is not None else None,
                 "channels": list(bot.joined.values()) if bot is not None else [],
                 "away_pending": bool(bot is not None and bot.own_away_pending),
+                "command_timeout": _command_timeout(self.server),
                 "queue_pending": {
                     "command.txt": queue_pending_lines(self.server, "command.txt"),
                     "events": bot.events.qsize() if bot is not None else 0,
@@ -356,30 +385,50 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
         if self.path.startswith("/files/"):
             self.write_file("append")
             return
-        if self.path != "/v1/command":
+        if self.path not in ("/v1/command", "/v1/send"):
             self.reply(404, {"error": "not found"})
             return
+        future = None
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= MAX_BODY:
                 raise ValueError("invalid Content-Length")
             body = json.loads(self.rfile.read(size))
-            if not isinstance(body, dict) or set(body) != {"line"} or not isinstance(body["line"], str):
-                raise ValueError("expected an object containing only line")
-            coro = self.server.bot.send_command(body["line"])
+            if self.path == "/v1/send":
+                target, text = validate_send_body(body)
+                bot = getattr(self.server, "bot", None)
+                if bot is None or not getattr(bot, "registered", False):
+                    self.reply(503, {"error": "IRC is not connected"})
+                    return
+                channel_name = bot._channel_name(target) if hasattr(bot, "_channel_name") else None
+                if channel_name is not None and bot.fold(channel_name) not in bot.joined:
+                    self.reply(400, {"error": "not joined to target channel"})
+                    return
+                coro = bot.send_command(f"PRIVMSG {target} :{text}", notify_hub=False)
+            else:
+                if not isinstance(body, dict) or set(body) != {"line"} or not isinstance(body["line"], str):
+                    raise ValueError("expected an object containing only line")
+                coro = self.server.bot.send_command(body["line"])
             try:
                 future = asyncio.run_coroutine_threadsafe(coro, self.server.loop)
             except RuntimeError:
                 coro.close()
                 self.reply(502, {"error": "IRC command failed"})
                 return
-            future.result(timeout=10)
+            future.result(timeout=_command_timeout(self.server))
         except (ValueError, UnicodeError) as error:
             self.reply(400, {"error": str(error)})
             return
         except FutureTimeoutError:
-            future.cancel()
+            if future is not None:
+                future.cancel()
             self.reply(502, {"error": "IRC command timed out", "delivery": "unknown"})
+            return
+        except ConnectionError as error:
+            if self.path == "/v1/send":
+                self.reply(503, {"error": "IRC is not connected"})
+            else:
+                self.reply(502, {"error": str(error)})
             return
         except RuntimeError:
             self.reply(502, {"error": "IRC command failed"})
@@ -678,7 +727,7 @@ class IRC:
         return {"nick": self.nick, "connected": connected,
                 "channels": channels, "dms": dms}
 
-    async def send_command(self, line, exclude=None):
+    async def send_command(self, line, exclude=None, notify_hub=True):
         prefix, command, params = parse_line(line)
         if prefix:
             raise ValueError("client prefixes are not allowed")
@@ -710,7 +759,7 @@ class IRC:
                 f":{self.nick}!{self.args.username}@hub PRIVMSG {params[0]} :{params[1]}",
                 exclude=exclude,
             )
-            if not params[1].startswith("\x01"):
+            if notify_hub and not params[1].startswith("\x01"):
                 self.enqueue_event(
                     self.nick, channel_name or params[0], params[1],
                     channel_name is None, own=True,
@@ -1656,6 +1705,8 @@ def parse_args(argv=None):
     parser.add_argument("--use-hub", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--hub-url")
     parser.add_argument("--hub-timeout", type=float)
+    parser.add_argument("--command-timeout", type=float,
+                        help="seconds to wait for one /v1/command or /v1/send request (default: 10)")
     parser.add_argument("--connect-timeout", type=float, help="IRC connection timeout in seconds")
     parser.add_argument("--away-timeout", type=float, help="seconds to wait for 305/306 before clearing a pending automatic AWAY")
     parser.add_argument("--interval", type=float, help="seconds between text file IRC messages (default: 2)")
@@ -1672,6 +1723,7 @@ def parse_args(argv=None):
         "sasl_account": None, "sasl_password_env": None,
         "client_host": "0.0.0.0", "client_port": 16667,
         "use_hub": True, "hub_url": "http://127.0.0.1:8090", "hub_timeout": 15,
+        "command_timeout": 10,
         "connect_timeout": 15,
         "away_timeout": 30,
         "interval": 2.0,
@@ -1681,7 +1733,7 @@ def parse_args(argv=None):
     attach_config_info(args, chosen, checked, config)
     section = apply_section(
         parser, args, config, "irc", defaults,
-        numeric={"hub_timeout", "connect_timeout", "interval", "away_timeout",
+        numeric={"hub_timeout", "command_timeout", "connect_timeout", "interval", "away_timeout",
                  "rejoin_delay", "rejoin_max_attempts", "invite_cooldown"},
         types={"nick": str, "username": str, "channel": list, "auto": list, "password_env": str, "sasl_account": str, "sasl_password_env": str},
     )
@@ -1693,6 +1745,8 @@ def parse_args(argv=None):
         parser.error("port must be between 1 and 65535")
     if not math.isfinite(args.hub_timeout) or args.hub_timeout <= 0:
         parser.error("hub-timeout must be positive and finite")
+    if not math.isfinite(args.command_timeout) or args.command_timeout <= 0:
+        parser.error("command-timeout must be positive and finite")
     if not math.isfinite(args.connect_timeout) or args.connect_timeout <= 0:
         parser.error("connect-timeout must be positive and finite")
     if not math.isfinite(args.away_timeout) or args.away_timeout <= 0:

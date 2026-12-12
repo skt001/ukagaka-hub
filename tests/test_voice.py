@@ -23,6 +23,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 # Tests talk to loopback services directly; environment proxies must not intercept.
 urlopen = build_opener(ProxyHandler({})).open
 
+import hub
 import sstp
 import voice
 from common.web_api import enqueue, escape_text, start_text_worker
@@ -94,7 +95,7 @@ class VoiceTests(unittest.TestCase):
                 process.wait(timeout=5)
                 process.stderr.close()
 
-    def test_sstp_to_voice_and_direct_plain_text(self):
+    def test_hub_to_sstp_and_voice_and_direct_plain_text(self):
         spoken = []
         delivered = []
         played = []
@@ -136,7 +137,7 @@ class VoiceTests(unittest.TestCase):
         server.engine = f"http://127.0.0.1:{engine.server_address[1]}"
         server.player, server.interval = "fake", 0.02
         server.keep_voice_file, server.convert_to_mp3 = True, True
-        server.main_style, server.sub_style = 108, 3
+        server.default_model_id = 108
         server.names = voice.Uuid7()
         encoder = patch.object(voice, "ffmpeg_encoder", return_value=None)
         encoder.start()
@@ -164,137 +165,171 @@ class VoiceTests(unittest.TestCase):
         sender.target_host, sender.target_port = "127.0.0.1", display.server_address[1]
         sender.sender, sender.charset, sender.timeout = "test", "UTF-8", 2
         sender.use_target = True
-        sender.use_voice = True
-        sender.voice_url = f"http://127.0.0.1:{server.server_address[1]}"
+        sender.use_hub = False
+        sender.hub_url = "http://127.0.0.1:1"
         self.workers(sender, sstp)
         self.serve(sender)
 
-        sender_url = f"http://127.0.0.1:{sender.server_address[1]}/v1/send"
+        hub_server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
+        hub_root = root / "hub"
+        (hub_root / "api").mkdir(parents=True)
+        hub_server.file_root, hub_server.file_lock = hub_root, threading.Lock()
+        hub_server.sstp_url = f"http://127.0.0.1:{sender.server_address[1]}"
+        hub_server.voice_url = f"http://127.0.0.1:{server.server_address[1]}"
+        hub_server.irc_url = "http://127.0.0.1:1"
+        hub_server.irc_target = "#test"
+        hub_server.timeout = 2
+        hub_server.voice_scope_0, hub_server.voice_scope_1 = 108, 3
+        hub_server.use_sstp = True
+        hub_server.use_voice = True
+        hub_server.use_irc = False
+        hub_server.forward_private = True
+        self.workers(hub_server, hub)
+        self.serve(hub_server)
+
+        hub_url = f"http://127.0.0.1:{hub_server.server_address[1]}/v1/events/sstp"
         voice_url = f"http://127.0.0.1:{server.server_address[1]}/v1/send"
         script = r"\0hello\1world\0back\e"
-        self.assertEqual(self.post(sender_url, {"script": script}), 202)
+        self.assertEqual(self.post(hub_url, {"sender": "test", "script": script}), 202)
         self.wait_for(lambda: len(played) == 3 and len(delivered) == 1)
         self.assertIn(b"Script: \\0hello\\1world\\0back\\e\r\n", delivered[0])
         self.assertEqual(spoken, [(108, "hello"), (3, "world"), (108, "back")])
 
-        self.assertEqual(self.post(voice_url, {"text": r"\1literal", "scope": 1}), 202)
+        self.assertEqual(self.post(voice_url, {"text": r"\1literal", "model_id": 1}), 202)
         self.wait_for(lambda: len(played) == 4)
-        self.assertEqual(spoken[-1], (3, r"\1literal"))
+        self.assertEqual(spoken[-1], (1, r"\1literal"))
         with self.assertRaises(HTTPError) as error:
-            self.post(voice_url, {"text": "invalid", "scope": True})
+            self.post(voice_url, {"text": "invalid", "model_id": True})
         self.assertEqual(error.exception.code, 400)
         error.exception.close()
         (root / "api" / "text.txt").write_text("plain file", encoding="utf-8")
         self.wait_for(lambda: len(played) == 5)
         self.assertEqual(spoken[-1], (108, "plain file"))
         with (root / "api" / "send.txt").open("a", encoding="utf-8") as file:
-            file.write(json.dumps({"text": "queued file", "scope": 1}) + "\n")
+            file.write(json.dumps({"text": "queued file", "model_id": 1}) + "\n")
         self.wait_for(lambda: len(played) == 6)
-        self.assertEqual(spoken[-1], (3, "queued file"))
+        self.assertEqual(spoken[-1], (1, "queued file"))
 
-    def test_slow_or_failed_sstp_does_not_block_voice(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "api").mkdir()
-            server = SimpleNamespace(file_root=root, file_lock=threading.Lock(),
-                                     target_host="sstp", target_port=9801, sender="test",
-                                     charset="UTF-8", timeout=1, use_target=True, use_voice=True,
-                                     voice_url="http://voice")
-            slow_started, release = threading.Event(), threading.Event()
-            received = []
+    def test_failed_sstp_does_not_block_voice(self):
+        server = SimpleNamespace(
+            timeout=1, use_sstp=True, sstp_url="http://sstp",
+            use_voice=True, voice_url="http://voice",
+            use_irc=False, irc_url="http://irc", irc_target="#test")
+        received = []
 
-            def send_sstp(*args):
-                slow_started.set()
-                release.wait(5)
+        def fake_post(url, body, timeout):
+            if url.startswith("http://sstp"):
                 raise ConnectionError("unavailable")
+            received.append(body)
+            return {}
 
-            class Response:
-                def __enter__(self):
-                    return self
-                def __exit__(self, *args):
-                    pass
-                def read(self, size):
-                    return b""
+        with patch.object(hub, "post_json", side_effect=fake_post):
+            hub.process_sstp_event(server, {"sender": "a", "script": r"\0one\1two\e"})
+        self.assertEqual(received, [{"text": "one", "model_id": 108},
+                                    {"text": "two", "model_id": 3}])
 
-            def send_voice(request, timeout):
-                received.append(json.loads(request.data))
-                return Response()
+    def test_failed_voice_does_not_block_sstp(self):
+        server = SimpleNamespace(
+            timeout=1, use_sstp=True, sstp_url="http://sstp",
+            use_voice=True, voice_url="http://voice",
+            use_irc=False, irc_url="http://irc", irc_target="#test")
+        received = []
 
-            with patch.object(sstp, "send_sstp", side_effect=send_sstp), \
-                 patch.object(sstp, "urlopen", side_effect=send_voice):
-                stop, workers = sstp.start_queues(server)
-                try:
-                    enqueue(server, "send.txt", {"script": r"\0one\e"})
-                    self.assertTrue(slow_started.wait(3))
-                    enqueue(server, "send.txt", {"script": r"\1two\e"})
-                    self.wait_for(lambda: len(received) == 2)
-                    self.assertEqual(received, [{"text": "one", "scope": 0},
-                                                {"text": "two", "scope": 1}])
-                finally:
-                    release.set()
-                    stop.set()
-                    workers.join()
+        def fake_post(url, body, timeout):
+            if url.startswith("http://voice"):
+                raise ConnectionError("unavailable")
+            received.append(body)
+            return {}
+
+        with patch.object(hub, "post_json", side_effect=fake_post):
+            hub.process_sstp_event(server, {"sender": "a", "script": r"\0hello\e"})
+        self.assertEqual(received, [{"script": r"\0hello\e"}])
 
     def test_disabled_voice_sends_only_sstp(self):
-        server = SimpleNamespace(target_host="sstp", target_port=9801, sender="test",
-                                 charset="UTF-8", timeout=1, use_target=True, use_voice=False)
-        with patch.object(sstp, "send_sstp", return_value=(200, "SSTP/1.1 200 OK")) as send, \
-             patch.object(sstp, "urlopen") as voice:
-            sstp.process_send(server, {"script": r"\0hello\e"})
-        send.assert_called_once()
-        voice.assert_not_called()
+        server = SimpleNamespace(
+            timeout=1, use_sstp=True, sstp_url="http://sstp",
+            use_voice=False, voice_url="http://voice",
+            use_irc=False, irc_url="http://irc", irc_target="#test")
+        with patch.object(hub, "post_json", return_value={}) as send:
+            hub.process_sstp_event(server, {"sender": "a", "script": r"\0hello\e"})
+        self.assertEqual([call.args[0] for call in send.call_args_list],
+                         ["http://sstp/v1/send"])
 
     def test_voice_only_does_not_send_to_sstp(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "api").mkdir()
             server = SimpleNamespace(file_root=root, file_lock=threading.Lock(),
-                                     timeout=1, use_target=False, use_voice=True,
-                                     voice_url="http://voice")
+                                     timeout=1, use_sstp=False, sstp_url="http://sstp",
+                                     use_voice=True, voice_url="http://voice",
+                                     use_irc=False, irc_url="http://irc",
+                                     irc_target="#test", forward_private=True)
             received = []
 
-            class Response:
-                def __enter__(self):
-                    return self
-                def __exit__(self, *args):
-                    pass
-                def read(self, size):
-                    return b""
+            def fake_post(url, body, timeout):
+                received.append((url, body))
+                return {}
 
-            def send_voice(request, timeout):
-                received.append(json.loads(request.data))
-                return Response()
-
-            with patch.object(sstp, "send_sstp") as send, \
-                 patch.object(sstp, "urlopen", side_effect=send_voice):
-                stop, workers = sstp.start_queues(server)
+            with patch.object(hub, "post_json", side_effect=fake_post):
+                stop, workers = hub.start_queues(server)
                 try:
-                    enqueue(server, "send.txt", {"script": r"\0hello\e"})
+                    enqueue(server, "sstp_events.txt",
+                            {"sender": "a", "script": r"\0hello\e"})
                     self.wait_for(lambda: len(received) == 1)
-                    self.assertEqual(received, [{"text": "hello", "scope": 0}])
-                    send.assert_not_called()
+                    self.assertEqual(received, [("http://voice/v1/send",
+                                                 {"text": "hello", "model_id": 108})])
                 finally:
                     stop.set()
                     workers.join()
 
-    def test_scope_accepts_direct_style_ids_and_segments_h_tag(self):
-        self.assertIsNone(voice.validate_body({"text": "x", "scope": 42}))
+    def test_model_id_accepts_every_style_id_directly_and_segments_h_tag(self):
+        for good in (0, 1, 42, 128):
+            with self.subTest(good=good):
+                self.assertIsNone(voice.validate_body({"text": "x", "model_id": good}))
         for bad in (-1, True, "42"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                voice.validate_body({"text": "x", "scope": bad})
-        self.assertEqual(sstp.segments(r"\0a\h[42]b\1c\e"),
-                         [(0, "a"), (42, "b"), (1, "c")])
+                voice.validate_body({"text": "x", "model_id": bad})
+        with self.assertRaises(ValueError):
+            voice.validate_body({"text": "x", "scope": 0})
+        self.assertEqual(hub.segments(r"\0a\h[42]b\1c\e"),
+                         [(0, "a", False), (42, "b", True), (1, "c", False)])
+        self.assertEqual(hub.segments(r"\h[0]a\e"), [(0, "a", True)])
+        self.assertEqual(hub.segments(r"\0a\e"), [(0, "a", False)])
+        self.assertEqual(hub.segments(r"\h[1]a\e"), [(1, "a", True)])
+        self.assertEqual(hub.segments(r"\1a\e"), [(1, "a", False)])
         with tempfile.TemporaryDirectory() as directory:
             txt = Path(directory) / "txt"
             txt.mkdir()
             server = SimpleNamespace(
-                txt=txt, main_style=108, sub_style=3, names=voice.Uuid7(),
+                txt=txt, names=voice.Uuid7(),
                 speech_thread=SimpleNamespace(is_alive=lambda: True))
-            voice.process_send(server, {"text": "hello", "scope": 42})
-            voice.process_send(server, {"text": "main", "scope": 0})
-            names = sorted(path.name for path in txt.iterdir())
-            self.assertTrue(any(name.endswith("_42.txt") for name in names), names)
-            self.assertTrue(any(name.endswith("_108.txt") for name in names), names)
+            for model_id in (0, 1, 42, 128):
+                voice.process_send(server, {"text": "hello", "model_id": model_id})
+            suffixes = {path.name.rsplit("_", 1)[-1] for path in txt.iterdir()}
+            self.assertEqual(suffixes, {"0.txt", "1.txt", "42.txt", "128.txt"})
+
+    def test_hub_maps_scopes_but_sends_h_tag_ids_directly(self):
+        server = SimpleNamespace(
+            timeout=1, use_sstp=False, sstp_url="http://sstp",
+            use_voice=True, voice_url="http://voice",
+            use_irc=False, irc_url="http://irc", irc_target="#test",
+            voice_scope_0=42, voice_scope_1=43)
+        received = []
+
+        def fake_post(url, body, timeout):
+            received.append(body)
+            return {}
+
+        with patch.object(hub, "post_json", side_effect=fake_post):
+            hub.process_sstp_event(
+                server,
+                {"sender": "a",
+                 "script": r"\h[0]zero\h[1]one\0scopezero\1scopeone\h[128]big\e"})
+        self.assertEqual(received, [{"text": "zero", "model_id": 0},
+                                    {"text": "one", "model_id": 1},
+                                    {"text": "scopezero", "model_id": 42},
+                                    {"text": "scopeone", "model_id": 43},
+                                    {"text": "big", "model_id": 128}])
 
     def test_synthesize_caps_engine_responses_and_playone_uses_timeout(self):
         class FakeResponse:
@@ -329,18 +364,18 @@ class VoiceTests(unittest.TestCase):
 
     def test_sakura_script_segments_preserve_escaped_text_and_scopes(self):
         script = r"\0こんにちは\s[10]\\\%\1世界\w3\0終わり\e"
-        self.assertEqual(sstp.segments(script), [(0, "こんにちは\\%"),
-                                                 (1, "世界"), (0, "終わり")])
+        self.assertEqual(hub.segments(script), [(0, "こんにちは\\%", False),
+                                                 (1, "世界", False), (0, "終わり", False)])
 
     def test_segments_preserve_words_after_escaped_newlines(self):
         for text in ("line1\nline2 second", "hello\nworld again",
                      "日本語\nEnglish words", "\nleading", "a\n\nb",
                      "line\n[foo] bar"):
             script = r"\0" + escape_text(text) + r"\e"
-            self.assertEqual(sstp.segments(script), [(0, text)], text)
+            self.assertEqual(hub.segments(script), [(0, text, False)], text)
         # Other SakuraScript tags are still skipped for voice.
-        self.assertEqual(sstp.segments(r"\0hello\s[10] world\e"),
-                         [(0, "hello world")])
+        self.assertEqual(hub.segments(r"\0hello\s[10] world\e"),
+                         [(0, "hello world", False)])
 
     def test_speech_split_uses_natural_boundaries_and_limits_long_text(self):
         text = "短い文。次の文。" + "あ" * 50 + "、" + "い" * 80 + "。"
@@ -657,40 +692,23 @@ class VoiceTests(unittest.TestCase):
             self.assertFalse(list(mp3.glob(".archive-*")))
             self.assertFalse((mp3 / ".test_3.segments.json").exists())
 
-    def test_slow_or_failed_voice_does_not_block_sstp(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "api").mkdir()
-            server = SimpleNamespace(file_root=root, file_lock=threading.Lock(),
-                                     target_host="sstp", target_port=9801, sender="test",
-                                     charset="UTF-8", timeout=1, use_target=True, use_voice=True,
-                                     voice_url="http://voice")
-            slow_started, release = threading.Event(), threading.Event()
-            received = []
+    def test_failed_voice_does_not_block_sstp_delivery(self):
+        server = SimpleNamespace(
+            timeout=1, use_sstp=True, sstp_url="http://sstp",
+            use_voice=True, voice_url="http://voice",
+            use_irc=False, irc_url="http://irc", irc_target="#test")
+        received = []
 
-            def send_voice(request, timeout):
-                slow_started.set()
-                release.wait(5)
+        def fake_post(url, body, timeout):
+            if url.startswith("http://voice"):
                 raise ConnectionError("unavailable")
+            received.append(body["script"])
+            return {}
 
-            def send_sstp(host, port, sender, charset, timeout, script):
-                received.append(script)
-                return 200, "SSTP/1.1 200 OK"
-
-            with patch.object(sstp, "send_sstp", side_effect=send_sstp), \
-                 patch.object(sstp, "urlopen", side_effect=send_voice):
-                stop, workers = sstp.start_queues(server)
-                try:
-                    enqueue(server, "send.txt", {"script": r"\0one\e"})
-                    self.assertTrue(slow_started.wait(3))
-                    enqueue(server, "send.txt", {"script": r"\1two\e"})
-                    self.wait_for(lambda: len(received) == 2)
-                    self.assertEqual(received, [r"\0one\e", r"\1two\e"])
-                finally:
-                    release.set()
-                    stop.set()
-                    workers.join()
-
+        with patch.object(hub, "post_json", side_effect=fake_post):
+            hub.process_sstp_event(server, {"sender": "a", "script": r"\0one\e"})
+            hub.process_sstp_event(server, {"sender": "a", "script": r"\1two\e"})
+        self.assertEqual(received, [r"\0one\e", r"\1two\e"])
 
 if __name__ == "__main__":
     unittest.main()

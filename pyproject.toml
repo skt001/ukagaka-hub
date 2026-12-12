@@ -1,0 +1,9 @@
+[project]
+name = "ukagaka-next"
+version = "0.1.0"
+description = "Ukagaka hub new project. One file per service, standard library only."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "skt001" }]
+requires-python = ">=3.11"
+dependencies = []

@@ -130,18 +130,6 @@ def player_found(player):
     return shutil.which(resolved) is not None
 
 
-def check_speakers(engine, style_ids, timeout=5):
-    """Return (configured IDs missing on the ENGINE, error text or None)."""
-    try:
-        with urlopen(f"{engine}/speakers", timeout=timeout) as response:
-            speakers = json.load(response)
-        found = {style["id"] for speaker in speakers
-                 for style in speaker["styles"] if type(style["id"]) is int}
-    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
-        return None, str(error)
-    return [style for style in style_ids if style not in found], None
-
-
 def free_dest(out_dir, name):
     dest = out_dir / name
     while dest.exists():
@@ -588,23 +576,21 @@ class Handler(WebFiles, BaseHTTPRequestHandler):
 
 
 def validate_body(body):
-    if not isinstance(body, dict) or set(body) != {"text", "scope"}:
-        raise ValueError("expected an object containing text and scope")
+    if not isinstance(body, dict) or set(body) != {"text", "model_id"}:
+        raise ValueError("expected an object containing text and model_id")
     if not isinstance(body["text"], str) or not body["text"].strip():
         raise ValueError("text must be a non-empty string")
-    # 0 and 1 keep their historical main/sub alias meaning; any larger
-    # value is a VOICEVOX style ID used directly.
-    if type(body["scope"]) is not int or body["scope"] < 0:
-        raise ValueError("scope must be a non-negative integer style ID (0=main, 1=sub)")
+    # Every model ID is used exactly as given. Scope-to-model mapping
+    # for scripts is the HUB service's job, not this entry point's.
+    if type(body["model_id"]) is not int or body["model_id"] < 0:
+        raise ValueError("model_id must be a non-negative integer style ID")
 
 
 def process_send(server, body):
     validate_body(body)
     if not server.speech_thread.is_alive():
         raise RuntimeError("speech worker stopped; text not queued")
-    style = (server.main_style if body["scope"] == 0
-             else server.sub_style if body["scope"] == 1
-             else body["scope"])
+    style = body["model_id"]
     name = f"{server.names.next()}_{style}.txt"
     temporary = server.txt / f".tmp-{name}"
     temporary.write_text(body["text"], encoding="utf-8")
@@ -613,7 +599,8 @@ def process_send(server, body):
 
 
 def process_text(server, file, stop):
-    body = {"text": file.read(), "scope": 0}
+    body = {"text": file.read(),
+            "model_id": getattr(server, "default_model_id", 108)}
     validate_body(body)
     enqueue(server, "send.txt", body)
     return True
@@ -677,8 +664,8 @@ def parse_args(argv=None):
     parser.add_argument("--listen-port", type=int)
     parser.add_argument("--engine")
     parser.add_argument("--player")
-    parser.add_argument("--main", type=int)
-    parser.add_argument("--sub", type=int)
+    parser.add_argument("--default-model-id", type=int,
+                        help="model ID for plain-text file input (default: 108)")
     parser.add_argument("--interval", type=float)
     parser.add_argument("--player-timeout", type=float, help="playback timeout in seconds")
     parser.add_argument("--engine-timeout", type=float, help="ENGINE request timeout in seconds")
@@ -688,7 +675,7 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     defaults = {"listen_host": "0.0.0.0", "listen_port": 8093,
                 "engine": "http://127.0.0.1:50021", "player": "auto",
-                "main": 108, "sub": 3, "interval": 1.0,
+                "default_model_id": 108, "interval": 1.0,
                 "player_timeout": 600, "engine_timeout": 120,
                 "keep_voice_file": False, "convert_to_mp3": False}
     config, chosen, checked = load_resolved_config(parser, args.config)
@@ -705,8 +692,8 @@ def parse_args(argv=None):
         parser.error("listen host must be a single host without whitespace")
     if any(ord(c) < 32 or ord(c) == 127 for c in args.player):
         parser.error("player must not contain control characters")
-    if not 1 <= args.listen_port <= 65535 or min(args.main, args.sub) < 0:
-        parser.error("invalid listen port or style ID")
+    if not 1 <= args.listen_port <= 65535 or args.default_model_id < 0:
+        parser.error("invalid listen port or default model ID")
     if not math.isfinite(args.interval) or args.interval <= 0:
         parser.error("interval must be positive and finite")
     if not math.isfinite(args.player_timeout) or args.player_timeout <= 0 \
@@ -730,16 +717,6 @@ def run(args, instance):
         CLIENT.warning("Player executable not found: %s "
                        "(player takes a single executable name or path, "
                        "without arguments; playback will fail until fixed)", args.player)
-    missing, probe_error = check_speakers(
-        args.engine.rstrip("/"), [args.main, args.sub],
-        timeout=min(getattr(args, "engine_timeout", 120), 5))
-    if probe_error is not None:
-        CLIENT.warning("Could not check speaker IDs on ENGINE %s: %s; continuing",
-                       args.engine, probe_error)
-    elif missing:
-        CLIENT.warning("Configured speaker IDs not found on ENGINE %s: %s; "
-                       "synthesis with those styles will fail",
-                       args.engine, ", ".join(str(style) for style in missing))
     server = ThreadingHTTPServer((args.listen_host, args.listen_port), Handler)
     configure_server(server, "voice")
     for name in ("txt", "wav", "mp3", "done"):
@@ -751,7 +728,7 @@ def run(args, instance):
     server.engine_timeout = getattr(args, "engine_timeout", ENGINE_TIMEOUT)
     server.player, server.interval = args.player, args.interval
     server.keep_voice_file, server.convert_to_mp3 = args.keep_voice_file, args.convert_to_mp3
-    server.main_style, server.sub_style = args.main, args.sub
+    server.default_model_id = args.default_model_id
     server.names = Uuid7()
     speech_stop = threading.Event()
     server.speech_thread = threading.Thread(target=speech_loop, args=(server, speech_stop),

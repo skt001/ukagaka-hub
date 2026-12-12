@@ -8,26 +8,32 @@
   <script src="/_ui.js" defer></script>
 </head>
 <body data-service="sstp">
-  <header><h1>SSTP 管理画面 <span data-listen-port></span></h1><p>APIリファレンスとファイル操作</p><p>推奨: 下のAPI送信 · <a href="#plain">平文投入（互換・制限環境用）は下部</a></p></header>
+  <header><h1>SSTP 管理画面 <span data-listen-port></span></h1><p>APIリファレンスとファイル操作</p><p>推奨: 下のAPI送信 · <a href="#plain">平文ファイルの投入は下部</a></p></header>
   <main>
     <section>
       <h2>さくらスクリプトを送る</h2>
-      <p><code>POST /v1/send</code> — <code>api/send.txt</code> にJSONを1行追記します。通常の送信はこのAPIが正経路です。下のファイル操作で同じJSONを改行付きで追記しても同じキューに入りますが、こちらは互換のための副経路です。スクリプトには制御文字や実際の改行を使えません。話者の切り替えは <code>\0</code> / <code>\1</code> のほか、VOICE連携では <code>\h[スタイルID]</code> で任意の話者を直指定できます。</p>
-      <pre>curl -H 'Content-Type: application/json' -d '{"script":"\\0こんにちは\\e"}' http://127.0.0.1:8092/v1/send</pre>
+      <p><code>POST /v1/events</code> — <code>api/events.txt</code> にJSONを1行追記します。キュー処理はHUB担当へ送ります。HUB担当はゴースト表示と読み上げとIRCへの配送を行います。use_hubが無効な場合はゴーストだけに送ります。<code>sender</code> は省略できます。省略した場合は空になります。スクリプトには制御文字や実際の改行を使えません。話者の切り替えは <code>\0</code> / <code>\1</code> のほか、<code>\h[スタイルID]</code> で任意の話者を直指定できます。</p>
+      <pre>curl -H 'Content-Type: application/json' -d '{"sender":"alice","script":"\\0こんにちは\\e"}' http://127.0.0.1:8092/v1/events</pre>
+      <label>送信者<input id="send-sender" placeholder="省略できます"></label>
       <label>スクリプト<textarea id="send-value" rows="3">\0こんにちは\e</textarea></label>
       <button id="send">送信</button><pre id="send-result" aria-live="polite"></pre>
-      <p>ファイルをポーリングして、有効な送信先に送ります。VOICE連携が有効な場合は、平文と話者区別をVOICE担当に送ります。送信先が両方無効ならAPIは503を返し、ファイルは処理せず保持します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。送信結果は <code>client.log</code> を確認してください。</p>
+      <p>ファイルをポーリングして処理します。送信先が無効ならAPIは503を返し、ファイルは処理せず保持します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。送信結果は <code>client.log</code> を確認してください。TCP受信口で受けた入力も同じeventsキューに入ります。use_hubが有効な場合はHUB担当へ送ります。SSTP over HTTPの <code>POST /api/sstp/v1</code> も同じ受信口で受け付けます。本文がSSTPの要求です。応答はHTTP 200でSSTPの応答を本文に返します。</p>
     </section>
-    <hr class="sep">
-    <section id="plain" class="legacy">
-      <h2>平文ファイルを投入する（互換・制限環境用）</h2>
-      <p>通常の送信は上のAPIを使います。こちらは制限された環境や互換のために残しています。画面からの投入はHTTPで <code>api/text.d/</code> にファイルを作ります。フォルダへのファイル配置でも同じワーカーが処理します。ファイル名の順に処理し、終わったファイルから削除します。全体をエスケープし、改行を <code>\n</code> に変換して <code>\0</code> と <code>\e</code> で囲み、<code>api/send.txt</code> に追加します。</p>
+    <section>
+      <h2>ゴーストだけの口（HUB担当からの受け渡し用）</h2>
+      <p><code>POST /v1/send</code> — <code>api/send.txt</code> にJSONを1行追記します。キュー処理はゴースト送信先だけに送ります。VOICE担当とIRC担当には届きません。HUB担当もゴーストへ届けるときにこの口を使います。なので、この口からHUB担当へは送れません。通常の送信は上のAPIを使ってください。読み上げは、上のAPIか平文ファイルの投入かTCP受信口か、HUB担当の <code>POST /v1/events/sstp</code> から行なってください。スクリプトには制御文字や実際の改行を使えません。話者の切り替えは <code>\0</code> / <code>\1</code> のほか、<code>\h[スタイルID]</code> で任意の話者を直指定できます。ただし、この口では読み上げの変換は行われません。</p>
+      <pre>curl -H 'Content-Type: application/json' -d '{"script":"\\0こんにちは\\e"}' http://127.0.0.1:8092/v1/send</pre>
+      <p>ファイルをポーリングして、ゴースト送信先に送ります。送信先が無効ならAPIは503を返し、ファイルは処理せず保持します。HTTP 202はファイルへの受付を示し、送信成功を保証しません。送信結果は <code>client.log</code> を確認してください。</p>
+    </section>
+    <section id="plain">
+      <h2>平文ファイルを投入する</h2>
+      <p>実ファイルの投入は入口です。<code>api/text.d/</code> に平文ファイルを置くと、同じワーカーが処理します。古い <code>api/text.txt</code> も自動でスプールへ移されます。ファイル名の順に処理し、終わったファイルから削除します。下の欄は試験用の入力です。画面から投入するとHTTPで <code>api/text.d/</code> にファイルを作ります。全体をエスケープし、改行を <code>\n</code> に変換して <code>\0</code> と <code>\e</code> で囲みます。送信者は空になり、話者は0だけになります。なのでスクリプトの意味は保たれません。use_hubが有効な場合は <code>api/events.txt</code> に追加し、HUB担当を経由して配送します。use_hubが無効な場合は <code>api/send.txt</code> に追加し、表示だけを行います。</p>
       <label>平文<textarea id="plain-value" rows="4">こんにちは</textarea></label>
       <button id="plain-send">平文ファイルを投入</button><pre id="plain-result" aria-live="polite"></pre>
       <p>処理に失敗したファイルは残ります。内容を変更すると再処理されます。</p>
     </section>
     <section id="files"></section>
-    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 稼働状態と配送キューの滞留・破棄を含みます。送信先の稼働は保証しません。</p></section>
+    <section id="state"><h2>状態</h2><p id="state-chip" aria-live="polite">状態を確認しています…</p><p><a href="/health"><code>GET /health</code></a> — 稼働状態と配送キューの滞留と成功件数と失敗件数を含みます。送信先の稼働は保証しません。</p></section>
   </main>
 </body>
 </html>
